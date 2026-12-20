@@ -53,12 +53,57 @@ namespace
  * Shorter than the wait after a firmware update, which has a boot loader and a firmware start in front of
  * it; what this waits out is a reset and a USB enumeration. Generous all the same, because the cost of
  * being too patient is a few more seconds of a progress light and the cost of being too impatient is a
- * user told to unplug a controller that was about to answer.
+ * user told to unplug a controller that was about to answer. A unit passed into WSL through usbipd has taken
+ * 27 seconds to reappear, against two or three on a plain Linux machine.
  */
-constexpr int RestartTimeoutMs = 30000;
+constexpr int RestartTimeoutMs = 60000;
 
 /** How often the port is tried while waiting for it. */
 constexpr int RestartProbeIntervalMs = 500;
+
+/**
+ * How long an answer from a port that never left the bus counts as the controller from before the restart.
+ *
+ * The firmware acknowledges the request and resets about a second later, so the first probe can reach the
+ * controller that is about to go - and the reconnection built on it then loses the port halfway through
+ * reading the motor assignment. Seen on a generation 4 unit, one restart in three. A real controller leaves
+ * the bus and that is what the wait looks for; this is for a port that does not, such as the simulator on
+ * a pseudo terminal, and is well past the firmware's delay.
+ */
+constexpr int RestartSettleMs = 5000;
+
+/**
+ * The longest name a power output can be given, in characters.
+ *
+ * The same limit the Windows driver holds its names to, because the names are for the same outputs and the
+ * phone has a row of its own to fit them in.
+ */
+constexpr size_t MaxOutputNameLength = 20;
+
+/** What a power output is called until it is given a name: "Output 1", the controller's own word. */
+std::string defaultOutputName(int output)
+{
+    return "Output " + std::to_string(output + 1);
+}
+
+/** The text with the spaces round it taken off. */
+std::string trimmed(const char *text)
+{
+    const std::string value = (text == nullptr) ? std::string() : std::string(text);
+    const size_t first = value.find_first_not_of(" \t\r\n");
+
+    if (first == std::string::npos)
+        return std::string();
+
+    return value.substr(first, value.find_last_not_of(" \t\r\n") - first + 1);
+}
+
+/** How many characters a UTF-8 string holds, rather than how many bytes: an accent is one character. */
+size_t characters(const std::string &text)
+{
+    return static_cast<size_t>(std::count_if(text.begin(), text.end(),
+                                             [](char c) { return (static_cast<unsigned char>(c) & 0xC0) != 0x80; }));
+}
 
 } // namespace
 
@@ -115,20 +160,33 @@ bool ScopeLink::initProperties()
     StepMultiplierNP.fill(getDeviceName(), "FOCUS_STEP_MULTIPLIER", "Step multiplier", OPTIONS_TAB, IP_RW, 60,
                           IPS_IDLE);
 
-    DeveloperSP[0].fill("ENABLED", "Shown", ISS_OFF);
-    DeveloperSP[1].fill("DISABLED", "Hidden", ISS_ON);
-    DeveloperSP.fill(getDeviceName(), "DEVELOPER_OPTIONS", "Controller diagnostics", OPTIONS_TAB, IP_RW, ISR_1OFMANY,
-                     60, IPS_IDLE);
-
     ParametersFileTP[0].fill("PATH", "File", "");
     ParametersFileTP.fill(getDeviceName(), "PARAMETERS_FILE", "Parameter file", PARAMETERS_TAB, IP_RW, 60, IPS_IDLE);
+
+    // What is plugged into each power output - "Main scope", "Guide scope" - which labels the output's
+    // controls whatever it runs as. Kept in this driver's configuration, because the controller holds no
+    // names; the Windows driver keeps its own the same way, for the clients it serves.
+    OutputNamesTP[0].fill("OUTPUT_1", "Output 1", defaultOutputName(0).c_str());
+    OutputNamesTP[1].fill("OUTPUT_2", "Output 2", defaultOutputName(1).c_str());
+    OutputNamesTP.fill(getDeviceName(), "OUTPUT_NAMES", "Output names", POWER_TAB, IP_RW, 60, IPS_IDLE);
 
     // Where a sync left the sky relative to the mechanism. It belongs with the settings that have to exist
     // before the device connects, rather than with the hardware properties: it is restored from the
     // configuration file and then used while the rotator is being set up, and a property that only appears
-    // after that is one there is nothing to restore into.
+    // after that is one there is nothing to restore into. Writable only while that happens: libindi refuses
+    // a new value for a read only property, the one in the configuration file included, so defined read
+    // only it was never restored at all - and the save on connect then wrote the zero over the saved value.
     RotatorOffsetNP[0].fill("OFFSET", "Sky - mechanism (degrees)", "%.2f", 0, 360, 0.01, 0);
-    RotatorOffsetNP.fill(getDeviceName(), "ROTATOR_SYNC_OFFSET", "Sync offset", ROTATOR_TAB, IP_RO, 60, IPS_IDLE);
+    RotatorOffsetNP.fill(getDeviceName(), "ROTATOR_SYNC_OFFSET", "Sync offset", ROTATOR_TAB, IP_RW, 60, IPS_IDLE);
+
+    // What the accelerometer read with the tube level, which belongs here for the same reason, and is
+    // writable only while it is loaded for the same reason too: once loaded it is set with the switch and
+    // never typed in.
+    OrientationReferenceNP[0].fill("X", "Up, X", "%.3f", -1, 1, 0.001, 0);
+    OrientationReferenceNP[1].fill("Y", "Up, Y", "%.3f", -1, 1, 0.001, 0);
+    OrientationReferenceNP[2].fill("Z", "Up, Z", "%.3f", -1, 1, 0.001, 0);
+    OrientationReferenceNP.fill(getDeviceName(), "ORIENTATION_REFERENCE_VECTOR", "Level reference", TELEMETRY_TAB,
+                                IP_RW, 60, IPS_IDLE);
 
     // Which controller the simulated one pretends to be. Generations differ in what they offer, not only
     // in what they report, so this is the only way to see the USB hub and the smart switch diagnostics
@@ -136,8 +194,8 @@ bool ScopeLink::initProperties()
     // Four entries for three generations, because a generation is not a frame layout. The same generation
     // 3 board runs interface 1.0 and 1.1, and 1.1 is what changes the frames - four bytes of digital
     // inputs out of the middle of both of them and the flap state onto the end of the status frame.
-    // Generation 4 exists only on 1.1 and adds a third motor and four more USB ports on top of it, so it
-    // needs no second entry of its own.
+    // Generation 4 exists only from 1.1, adds a third motor and four more USB ports on top of it, and is
+    // simulated on 1.3 - the firmware it ships with - so it needs no second entry of its own.
     SimulatedGenerationSP[0].fill("GENERATION_2", "2", ISS_OFF);
     SimulatedGenerationSP[1].fill("GENERATION_3", "3", ISS_ON);
     SimulatedGenerationSP[2].fill("GENERATION_3_IF11", "3, interface 1.1", ISS_OFF);
@@ -146,23 +204,33 @@ bool ScopeLink::initProperties()
                                ISR_1OFMANY, 60, IPS_IDLE);
 
     defineProperty(StepMultiplierNP);
-    defineProperty(DeveloperSP);
     defineProperty(SimulatedGenerationSP);
     defineProperty(ParametersFileTP);
     defineProperty(RotatorOffsetNP);
+    defineProperty(OrientationReferenceNP);
+    defineProperty(OutputNamesTP);
 
     loadConfig(true, StepMultiplierNP.getName());
-    loadConfig(true, DeveloperSP.getName());
     loadConfig(true, SimulatedGenerationSP.getName());
     loadConfig(true, ParametersFileTP.getName());
+    loadConfig(true, OutputNamesTP.getName());
     loadConfig(true, RotatorOffsetNP.getName());
+    loadConfig(true, OrientationReferenceNP.getName());
+
+    adoptOrientationReference();
+
+    // Withdrawn until a controller with an accelerometer connects, the same as the sync offset below, and
+    // published read only from then on.
+    deleteProperty(OrientationReferenceNP);
+    OrientationReferenceNP.setPermission(IP_RO);
 
     // The sync offset has to be defined for its saved value to be read back into it, and read back before
     // the first connection, because identify() takes the offset from it. It is withdrawn again straight
     // away: a controller with no motor assigned to the rotator must not carry a rotator tab, and until one
     // has connected there is nothing that says whether it does. updateProperties() puts it back when the
-    // assignment turns out to name a rotator.
+    // assignment turns out to name a rotator, read only: a sync is what changes it.
     deleteProperty(RotatorOffsetNP);
+    RotatorOffsetNP.setPermission(IP_RO);
 
     // --- Identification ------------------------------------------------------------------------------
 
@@ -182,6 +250,10 @@ bool ScopeLink::initProperties()
     CapParkSP[0].fill("PARK", "Close", ISS_OFF);
     CapParkSP[1].fill("UNPARK", "Open", ISS_OFF);
     CapParkSP.fill(getDeviceName(), "CAP_PARK", "Front flap", MAIN_CONTROL_TAB, IP_RW, ISR_1OFMANY, 60, IPS_IDLE);
+
+    // INDI's dust cap interface has no stop of its own, so the flap's is the driver's.
+    CapAbortSP[0].fill("ABORT", "Stop", ISS_OFF);
+    CapAbortSP.fill(getDeviceName(), "FLAP_ABORT", "Front flap", MAIN_CONTROL_TAB, IP_RW, ISR_ATMOST1, 60, IPS_IDLE);
 
     CapPositionNP[0].fill("POSITION_STEPS", "Position (steps)", "%.0f", 0, 1000000, 1, 0);
     CapPositionNP[1].fill("POSITION_RATIO", "Travel (0-1)", "%.2f", 0, 1, 0.01, 0);
@@ -212,11 +284,32 @@ bool ScopeLink::initProperties()
     TemperatureNP[2].fill("DELTA_T", "Mirror - ambient (K)", "%.1f", -200, 200, 0.1, 0);
     TemperatureNP.fill(getDeviceName(), "TEMPERATURE_READINGS", "Temperatures", TELEMETRY_TAB, IP_RO, 60, IPS_IDLE);
 
+    ClimateNP[0].fill("HUMIDITY", "Humidity (%)", "%.1f", 0, 100, 0.1, 0);
+    ClimateNP[1].fill("DEW_POINT", "Dew point (C)", "%.1f", -100, 100, 0.1, 0);
+    ClimateNP[2].fill("DEW_MARGIN", "Above dew point (K)", "%.1f", -200, 200, 0.1, 0);
+    ClimateNP.fill(getDeviceName(), "CLIMATE_READINGS", "Climate", TELEMETRY_TAB, IP_RO, 60, IPS_IDLE);
+
+    AccelerationNP[0].fill("X", "X (mg)", "%.0f", -16000, 16000, 1, 0);
+    AccelerationNP[1].fill("Y", "Y (mg)", "%.0f", -16000, 16000, 1, 0);
+    AccelerationNP[2].fill("Z", "Z (mg)", "%.0f", -16000, 16000, 1, 0);
+    AccelerationNP.fill(getDeviceName(), "ACCELERATION", "Tilt", TELEMETRY_TAB, IP_RO, 60, IPS_IDLE);
+
+    OrientationNP[0].fill("ALTITUDE", "Altitude (deg)", "%.1f", -90, 90, 0.1, 0);
+    OrientationNP[1].fill("ROLL", "Roll (deg)", "%.1f", -180, 180, 0.1, 0);
+    OrientationNP.fill(getDeviceName(), "TUBE_ORIENTATION", "Orientation", TELEMETRY_TAB, IP_RO, 60, IPS_IDLE);
+
+    OrientationReferenceSP[0].fill("SET", "Tube is level now", ISS_OFF);
+    OrientationReferenceSP[1].fill("CLEAR", "Clear", ISS_OFF);
+    OrientationReferenceSP.fill(getDeviceName(), "ORIENTATION_REFERENCE", "Level reference", TELEMETRY_TAB, IP_RW,
+                                ISR_ATMOST1, 60, IPS_IDLE);
+
     // The widgets are filled in at connect time by sizeHardwareProperties, because how many there are is
     // the controller's answer rather than this driver's. Only the group itself is named here.
     MotorLoadNP.fill(getDeviceName(), "MOTOR_LOAD", "Motor load", TELEMETRY_TAB, IP_RO, 60, IPS_IDLE);
+    MotorPositionNP.fill(getDeviceName(), "MOTOR_POSITION", "Motor position", TELEMETRY_TAB, IP_RO, 60, IPS_IDLE);
+    MotorMotionTP.fill(getDeviceName(), "MOTOR_MOTION", "Motor motion", TELEMETRY_TAB, IP_RO, 60, IPS_IDLE);
 
-    ControllerNP[0].fill("SENSOR_SUPPLY", "IR sensor supply (V)", "%.1f", 0, 30, 0.1, 0);
+    ControllerNP[0].fill("SENSOR_SUPPLY", "Sensor supply (V)", "%.1f", 0, 30, 0.1, 0);
     ControllerNP[1].fill("CONTROLLER_SUPPLY", "Controller supply (V)", "%.1f", 0, 30, 0.1, 0);
     ControllerNP[2].fill("CONTROLLER_TEMPERATURE", "Die temperature (C)", "%.0f", -50, 150, 1, 0);
     ControllerNP[3].fill("CPU_LOAD", "CPU load (%)", "%.0f", 0, 100, 1, 0);
@@ -244,6 +337,14 @@ bool ScopeLink::initProperties()
     AuxPowerSP[0].fill("AUX_1", "Output 1", ISS_OFF);
     AuxPowerSP[1].fill("AUX_2", "Output 2", ISS_OFF);
     AuxPowerSP.fill(getDeviceName(), "AUX_POWER", "Auxiliary outputs", POWER_TAB, IP_RW, ISR_NOFMANY, 60, IPS_IDLE);
+
+    // From interface 1.3 either output can run as a dew heater, switched on for a share of every second. The
+    // elements are filled at connect time, one per output that is a heater - see sizeHardwareProperties.
+    DewHeaterNP.fill(getDeviceName(), "DEW_HEATER_DUTY", "Dew heaters (%)", POWER_TAB, IP_RW, 60, IPS_IDLE);
+    // Labels short enough for the label column of KStars' control panel, which cuts a longer one in the middle
+    DewHeaterAutoSP.fill(getDeviceName(), "DEW_HEATER_AUTO", "Automatic dew", POWER_TAB, IP_RW, ISR_NOFMANY, 60,
+                         IPS_IDLE);
+    DewHeaterLP.fill(getDeviceName(), "DEW_HEATER_DEW_POINT", "Following dew", POWER_TAB, IPS_IDLE);
 
     // As with the motor load, the lamps are filled in at connect time: a generation 3 hub has two ports
     // and reports a fault for each, and a generation 4 hub has six and reports none.
@@ -283,6 +384,21 @@ bool ScopeLink::initProperties()
     }
 
     FaultStoreTP.fill(getDeviceName(), "FAULT_STORE", "Fault store", DIAGNOSTICS_TAB, IP_RO, 60, IPS_IDLE);
+
+    // The same faults again, for a program rather than a person: each one a line of JSON with the number
+    // the controller sends for it and the whole freeze frame, which the log can only carry cut short.
+    for (size_t index = 0; index < MaxShownFaults; index++)
+    {
+        const std::string name  = "FAULT_" + std::to_string(index);
+        const std::string label = "Fault " + std::to_string(index + 1);
+
+        FaultDetailsTP[index].fill(name.c_str(), label.c_str(), "");
+    }
+
+    FaultDetailsTP.fill(getDeviceName(), "FAULT_DETAILS", "Fault details", DIAGNOSTICS_TAB, IP_RO, 60, IPS_IDLE);
+
+    FaultClearNP[0].fill("CODE", "Fault number", "%.0f", 0, 65535, 1, 0);
+    FaultClearNP.fill(getDeviceName(), "FAULT_CLEAR", "Clear one fault", DIAGNOSTICS_TAB, IP_RW, 60, IPS_IDLE);
 
     EepromNP[0].fill("PAGE_ERASE", "Page erases", "%.0f", 0, 1e9, 1, 0);
     EepromNP[1].fill("DATASET", "Dataset writes", "%.0f", 0, 65535, 1, 0);
@@ -330,7 +446,10 @@ bool ScopeLink::initProperties()
     // between needs to be able to set it.
     m_serialConnection->setDefaultBaudRate(Connection::Serial::B_115200);
     m_serialConnection->setDefaultPort("/dev/ttyACM0");
-    m_serialConnection->registerHandshake([this]() { return handshake(); });
+    m_serialConnection->registerHandshake([this]()
+    {
+        return handshake();
+    });
 
     registerConnection(m_serialConnection);
 
@@ -382,9 +501,6 @@ bool ScopeLink::updateProperties()
 
         if (!m_bootloaderOnly)
         {
-            if (DeveloperSP[0].getState() == ISS_ON)
-                defineDeveloperProperties();
-
             // The travel just read from the controller is written back to the configuration file, so that
             // a client restoring an older one - after a recalibration, or after a session in simulation -
             // is not refused on the next start. It belongs here rather than beside the read because
@@ -400,7 +516,6 @@ bool ScopeLink::updateProperties()
         deleteProperty(IdentificationTP.getName());
         deleteProperty(RotatorOffsetNP);
         deleteHardwareProperties();
-        deleteDeveloperProperties();
     }
 
     return true;
@@ -415,13 +530,17 @@ void ScopeLink::sizeHardwareProperties()
     // and the status frame reports it by motor, so numbering them is what the wire actually says - the
     // Calibration tab is where the assignment turns a motor into a job it can be named after.
     MotorLoadNP.resize(static_cast<size_t>(capabilities.motorCount));
+    MotorPositionNP.resize(static_cast<size_t>(capabilities.motorCount));
+    MotorMotionTP.resize(static_cast<size_t>(capabilities.motorCount));
 
     for (int index = 0; index < capabilities.motorCount; index++)
     {
         const std::string name  = "MOTOR_" + std::to_string(index + 1);
-        const std::string label = "Motor " + std::to_string(index + 1) + " (%)";
+        const std::string motor = "Motor " + std::to_string(index + 1);
 
-        MotorLoadNP[index].fill(name.c_str(), label.c_str(), "%.0f", 0, 100, 1, 0);
+        MotorLoadNP[index].fill(name.c_str(), (motor + " (%)").c_str(), "%.0f", 0, 100, 1, 0);
+        MotorPositionNP[index].fill(name.c_str(), (motor + " (steps)").c_str(), "%.0f", INT32_MIN, INT32_MAX, 1, 0);
+        MotorMotionTP[index].fill(name.c_str(), motor.c_str(), motionName(scopelink::MotorDirection::Halted));
     }
 
     buildCalibrationChannels();
@@ -449,6 +568,34 @@ void ScopeLink::sizeHardwareProperties()
 
         UsbHubLP[ports + index].fill(name.c_str(), label.c_str(), IPS_IDLE);
     }
+
+    // One element per output that runs as a dew heater, named for the output so that a script finds the same
+    // element whichever of the two is the heater. Which they are only the status frame says.
+    m_heaterOutputs.clear();
+
+    if (capabilities.hasPowerOutputModes)
+    {
+        for (int output = 0; output < scopelink::Status::PowerOutputCount; output++)
+        {
+            if (m_device->status().powerOutputIsDewHeater(output))
+                m_heaterOutputs.push_back(output);
+        }
+    }
+
+    const size_t heaters = m_heaterOutputs.size();
+
+    DewHeaterNP.resize(heaters);
+    DewHeaterAutoSP.resize(heaters);
+    DewHeaterLP.resize(heaters);
+
+    for (size_t index = 0; index < heaters; index++)
+    {
+        const std::string name = "OUTPUT_" + std::to_string(m_heaterOutputs[index] + 1);
+
+        DewHeaterNP[index].fill(name.c_str(), name.c_str(), "%.0f", 0, 100, 1, 0);
+        DewHeaterAutoSP[index].fill(name.c_str(), name.c_str(), ISS_OFF);
+        DewHeaterLP[index].fill(name.c_str(), name.c_str(), IPS_IDLE);
+    }
 }
 
 void ScopeLink::defineHardwareProperties()
@@ -468,16 +615,32 @@ void ScopeLink::defineHardwareProperties()
 
     const scopelink::Capabilities &capabilities = m_device->capabilities();
 
-    if (capabilities.hasTemperatureSensor)
-    {
+    // Every sensor module measures the air, so the focuser has a temperature on all of them. The three
+    // readings beside each other and the fan targets need the mirror, which takes the infrared sensor.
+    if (capabilities.hasAmbientTemperature)
         defineProperty(FocusTemperatureNP);
+
+    if (capabilities.hasMirrorTemperature)
+    {
         defineProperty(TemperatureNP);
         defineProperty(FanTargetNP);
+    }
+
+    if (capabilities.hasHumidity)
+        defineProperty(ClimateNP);
+
+    if (capabilities.hasAcceleration)
+    {
+        defineProperty(AccelerationNP);
+        defineProperty(OrientationNP);
+        defineProperty(OrientationReferenceSP);
+        defineProperty(OrientationReferenceNP);
     }
 
     if (hasUsableFlap())
     {
         defineProperty(CapParkSP);
+        defineProperty(CapAbortSP);
         defineProperty(CapPositionNP);
     }
 
@@ -490,10 +653,23 @@ void ScopeLink::defineHardwareProperties()
     defineProperty(LightIntensityNP);
     defineProperty(RailsNP);
     defineProperty(MotorLoadNP);
+    defineProperty(MotorPositionNP);
+    defineProperty(MotorMotionTP);
+    defineProperty(ControllerNP);
     defineProperty(FanOverrideSP);
     defineProperty(FanStateSP);
 
+    // Labelled here, as they are defined, and not only when the names change: the names are read from the
+    // configuration before this property is filled, and filling it puts the default labels back
+    labelOutputs();
     defineProperty(AuxPowerSP);
+
+    if (!m_heaterOutputs.empty())
+    {
+        defineProperty(DewHeaterNP);
+        defineProperty(DewHeaterAutoSP);
+        defineProperty(DewHeaterLP);
+    }
 
     if (capabilities.hasUsbHub)
         defineProperty(UsbHubLP);
@@ -515,6 +691,8 @@ void ScopeLink::defineHardwareProperties()
     defineProperty(FaultCountNP);
     defineProperty(DiagnosticActionSP);
     defineProperty(FaultStoreTP);
+    defineProperty(FaultDetailsTP);
+    defineProperty(FaultClearNP);
     defineProperty(EepromNP);
     defineProperty(LinkHealthTP);
 
@@ -533,17 +711,29 @@ void ScopeLink::deleteHardwareProperties()
 
     deleteProperty(FocusTemperatureNP.getName());
     deleteProperty(TemperatureNP.getName());
+    deleteProperty(ClimateNP.getName());
+    deleteProperty(AccelerationNP.getName());
+    deleteProperty(OrientationNP.getName());
+    deleteProperty(OrientationReferenceSP.getName());
+    deleteProperty(OrientationReferenceNP.getName());
     deleteProperty(FanTargetNP.getName());
     deleteProperty(CapParkSP.getName());
+    deleteProperty(CapAbortSP.getName());
     deleteProperty(CapPositionNP.getName());
     deleteProperty(FlapStateTP.getName());
     deleteProperty(LightSP.getName());
     deleteProperty(LightIntensityNP.getName());
     deleteProperty(RailsNP.getName());
     deleteProperty(MotorLoadNP.getName());
+    deleteProperty(MotorPositionNP.getName());
+    deleteProperty(MotorMotionTP.getName());
+    deleteProperty(ControllerNP.getName());
     deleteProperty(FanOverrideSP.getName());
     deleteProperty(FanStateSP.getName());
     deleteProperty(AuxPowerSP.getName());
+    deleteProperty(DewHeaterNP.getName());
+    deleteProperty(DewHeaterAutoSP.getName());
+    deleteProperty(DewHeaterLP.getName());
     deleteProperty(UsbHubLP.getName());
 
     for (ParameterGroup &group : m_parameterGroups)
@@ -563,6 +753,8 @@ void ScopeLink::deleteHardwareProperties()
     deleteProperty(FaultCountNP.getName());
     deleteProperty(DiagnosticActionSP.getName());
     deleteProperty(FaultStoreTP.getName());
+    deleteProperty(FaultDetailsTP.getName());
+    deleteProperty(FaultClearNP.getName());
     deleteProperty(EepromNP.getName());
     deleteProperty(LinkHealthTP.getName());
 
@@ -570,17 +762,6 @@ void ScopeLink::deleteHardwareProperties()
     deleteProperty(CalibrationStatusNP.getName());
     deleteProperty(CalibrationStepNP.getName());
     deleteProperty(CalibrationActionSP.getName());
-}
-
-void ScopeLink::defineDeveloperProperties()
-{
-    if (isConnected())
-        defineProperty(ControllerNP);
-}
-
-void ScopeLink::deleteDeveloperProperties()
-{
-    deleteProperty(ControllerNP.getName());
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -632,7 +813,7 @@ bool ScopeLink::identify()
         // motion - is the one a real controller takes.
         const int selected       = SimulatedGenerationSP.findOnSwitchIndex();
         const int generation     = (selected == 0) ? 2 : ((selected == 3) ? 4 : 3);
-        const int interfaceMinor = (selected >= 2) ? 1 : 0;
+        const int interfaceMinor = (selected == 3) ? 3 : ((selected == 2) ? 1 : 0);
 
         LOGF_INFO("Simulation is on. Answering as a generation %d controller on interface 1.%d; no port is "
                   "opened.",
@@ -696,6 +877,11 @@ bool ScopeLink::identify()
     m_roles             = m_device->roles();
     m_rotatorSyncOffset = RotatorOffsetNP[0].getValue();
 
+    // A controller unplugged in a warm room and plugged in again in a cold one would otherwise spend the
+    // first minute reporting its way down from where it was last time.
+    m_readingFilter.reset();
+    m_smoothedAcceleration.reset();
+
     LOGF_INFO("Motor assignment: %s.", m_roles.toString().c_str());
 
     if (!adoptMotorRoles())
@@ -717,8 +903,10 @@ bool ScopeLink::identify()
     setDriverInterface(interfaces);
     syncDriverInfo();
 
-    if (!capabilities.hasTemperatureSensor)
-        LOG_INFO("This unit has no temperature sensor fitted, so no temperature readings are offered.");
+    if (!capabilities.hasAmbientTemperature)
+        LOG_INFO("This unit has no sensor module fitted, so no temperature readings are offered.");
+    else if (!capabilities.hasMirrorTemperature)
+        LOG_INFO("This unit's sensor module has no infrared sensor, so the mirror temperature is not offered.");
 
     m_catalogue = scopelink::buildDidCatalogue(capabilities);
 
@@ -1053,6 +1241,8 @@ void ScopeLink::restartController()
     const auto now = std::chrono::steady_clock::now();
 
     m_restarting       = true;
+    m_restartPortGone  = false;
+    m_restartSettled   = now + std::chrono::milliseconds(RestartSettleMs);
     m_restartDeadline  = now + std::chrono::milliseconds(RestartTimeoutMs);
     m_restartNextProbe = now + std::chrono::milliseconds(RestartProbeIntervalMs);
 
@@ -1124,6 +1314,14 @@ bool ScopeLink::controllerAnswers()
     if (!port.reopen())
     {
         LOGF_DEBUG("The restarted ScopeLink's port is not there yet: %s", port.lastError().c_str());
+        m_restartPortGone = true;
+        return false;
+    }
+
+    if (!m_restartPortGone && (std::chrono::steady_clock::now() < m_restartSettled))
+    {
+        LOGF_DEBUG("%s has not left the bus yet, so what is on it is the ScopeLink from before the restart.",
+                   m_restartPort.c_str());
         return false;
     }
 
@@ -1191,7 +1389,7 @@ void ScopeLink::TimerHit()
     {
         // Nothing is polled while the controller is away: there is no port open, and the poll's own idea
         // of a controller that has stopped answering would take the device down three polls into a
-        // restart that has thirty seconds to finish in.
+        // restart that has a minute to finish in.
         tickControllerRestart();
 
         // A finished restart connects again, and connecting arms the timer itself through
@@ -1252,7 +1450,7 @@ void ScopeLink::publishFocuser(const scopelink::Status &status)
     {
         // No focuser, but possibly still a temperature sensor: the reading is the controller's rather than
         // the focuser's, and a client watching it has no interest in which motors are assigned to what.
-        if (m_device->capabilities().hasTemperatureSensor)
+        if (m_device->capabilities().hasAmbientTemperature)
         {
             FocusTemperatureNP[0].setValue(status.ambientTemperatureCelsius());
             FocusTemperatureNP.setState(status.ambientTemperatureValid ? IPS_OK : IPS_ALERT);
@@ -1302,9 +1500,9 @@ void ScopeLink::publishFocuser(const scopelink::Status &status)
 
     FocusAbsPosNP.apply();
 
-    if (m_device->capabilities().hasTemperatureSensor)
+    if (m_device->capabilities().hasAmbientTemperature)
     {
-        // A failed infrared sensor reports a raw value that converts to a plausible looking -273 degrees,
+        // A failed sensor reports a raw value that converts to a plausible looking -273 degrees,
         // so a reading that is not believable is published as an alert rather than as a number.
         if (status.ambientTemperatureValid)
         {
@@ -1367,13 +1565,29 @@ void ScopeLink::publishTelemetry(const scopelink::Status &status)
     RailsNP.setState(IPS_OK);
     RailsNP.apply();
 
+    bool anyMoving = false;
+
     for (size_t index = 0; index < MotorLoadNP.size(); index++)
-        MotorLoadNP[index].setValue(status.motor(static_cast<int>(index)).load);
+    {
+        const scopelink::MotorReading motor = status.motor(static_cast<int>(index));
+
+        MotorLoadNP[index].setValue(motor.load);
+        MotorPositionNP[index].setValue(motor.position);
+        MotorMotionTP[index].setText(motionName(motor.direction));
+
+        anyMoving = anyMoving || motor.moving;
+    }
 
     MotorLoadNP.setState(IPS_OK);
     MotorLoadNP.apply();
 
-    if (m_device->capabilities().hasTemperatureSensor)
+    // Busy while any of them turns, whoever started it: the focuser, the flap, or the Calibration tab.
+    MotorPositionNP.setState(anyMoving ? IPS_BUSY : IPS_OK);
+    MotorPositionNP.apply();
+    MotorMotionTP.setState(anyMoving ? IPS_BUSY : IPS_OK);
+    MotorMotionTP.apply();
+
+    if (m_device->capabilities().hasMirrorTemperature)
     {
         const bool usable = status.ambientTemperatureValid && status.mirrorTemperatureValid;
 
@@ -1388,14 +1602,13 @@ void ScopeLink::publishTelemetry(const scopelink::Status &status)
         TemperatureNP.apply();
     }
 
+    publishSensorModule(status);
+
     FaultCountNP[0].setValue(status.storedFaultCount);
     FaultCountNP[1].setValue(status.activeFaultCount);
     FaultCountNP.setState((status.activeFaultCount > 0) ? IPS_ALERT :
-                                                          ((status.storedFaultCount > 0) ? IPS_BUSY : IPS_OK));
+                          ((status.storedFaultCount > 0) ? IPS_BUSY : IPS_OK));
     FaultCountNP.apply();
-
-    if (DeveloperSP[0].getState() != ISS_ON)
-        return;
 
     ControllerNP[0].setValue(status.sensorSupplyVoltage / 1000.0);
     ControllerNP[1].setValue(status.controllerSupplyVoltage / 1000.0);
@@ -1406,6 +1619,194 @@ void ScopeLink::publishTelemetry(const scopelink::Status &status)
     ControllerNP[6].setValue(status.i2cErrorCounter);
     ControllerNP.setState(IPS_OK);
     ControllerNP.apply();
+}
+
+void ScopeLink::publishSensorModule(const scopelink::Status &status)
+{
+    const scopelink::Capabilities &capabilities = m_device->capabilities();
+
+    // Not available is published as an alert rather than as a number, the same as a temperature: a module
+    // that has the sensor and is not getting a reading out of it has something wrong with it. Only readings
+    // that are there are fed to the filter, so that one coming back after a while starts afresh rather than
+    // ramping in from where it was before it stopped.
+    if (capabilities.hasHumidity)
+    {
+        bool usable = status.humidityValid && status.dewPointValid;
+
+        if (usable)
+        {
+            const double dewPoint = m_readingFilter.dewPoint(status.timestamp, status.dewPointCelsius());
+
+            ClimateNP[0].setValue(m_readingFilter.humidity(status.timestamp, status.humidityPercent()));
+            ClimateNP[1].setValue(dewPoint);
+
+            // The mirror's distance from the dew point rather than the air's, because the mirror is what
+            // fogs: one that has radiated itself a few degrees below the air is wet while the air is still
+            // clear. Where the mirror is not being measured the air is the next best thing, which is what
+            // the Windows driver falls back on too.
+            if (status.mirrorTemperatureValid)
+                ClimateNP[2].setValue(status.mirrorTemperatureCelsius() - dewPoint);
+            else if (status.ambientTemperatureValid)
+                ClimateNP[2].setValue(status.ambientTemperatureCelsius() - dewPoint);
+            else
+                usable = false;
+        }
+
+        ClimateNP.setState(usable ? IPS_OK : IPS_ALERT);
+        ClimateNP.apply();
+    }
+
+    if (!capabilities.hasAcceleration)
+        return;
+
+    if (status.accelerationValid)
+    {
+        m_smoothedAcceleration = m_readingFilter.acceleration(
+            status.timestamp, { static_cast<double>(status.accelerationX), static_cast<double>(status.accelerationY),
+                                static_cast<double>(status.accelerationZ) });
+
+        for (size_t axis = 0; axis < 3; axis++)
+            AccelerationNP[axis].setValue((*m_smoothedAcceleration)[axis]);
+    }
+    else
+    {
+        m_smoothedAcceleration.reset();
+    }
+
+    AccelerationNP.setState(status.accelerationValid ? IPS_OK : IPS_ALERT);
+    AccelerationNP.apply();
+
+    publishOrientation();
+}
+
+void ScopeLink::publishOrientation()
+{
+    std::optional<scopelink::TubeOrientation> orientation;
+
+    if (m_smoothedAcceleration)
+        orientation = scopelink::TubeOrientation::from(*m_smoothedAcceleration, m_orientationReference);
+
+    // A reading too weak to be gravity - a sensor in free fall or one returning nonsense - has no direction
+    // in it, and is an alert for the same reason a missing one is.
+    if (!orientation)
+    {
+        OrientationNP.setState(IPS_ALERT);
+        OrientationNP.apply();
+
+        return;
+    }
+
+    OrientationNP[0].setValue(orientation->altitude());
+
+    // Within five degrees of the zenith or the nadir the roll cannot be measured: rolling the tube there
+    // turns it about the very direction the sensor sees. The last roll is held, and the property goes idle
+    // to say that it is being held rather than measured.
+    if (orientation->roll())
+    {
+        OrientationNP[1].setValue(*orientation->roll());
+        OrientationNP.setState(IPS_OK);
+    }
+    else
+    {
+        OrientationNP.setState(IPS_IDLE);
+    }
+
+    OrientationNP.apply();
+}
+
+void ScopeLink::setOrientationReference()
+{
+    // From the smoothed axes, which are a second's worth of readings rather than one sample of a tube
+    // somebody's hand has just left.
+    if (!m_device->hasFreshStatus() || !m_smoothedAcceleration)
+    {
+        LOG_ERROR("The sensor module is not reporting an acceleration, so there is no reference to take.");
+        OrientationReferenceSP.setState(IPS_ALERT);
+
+        return;
+    }
+
+    scopelink::TubeOrientation::Vector reference;
+
+    try
+    {
+        reference = scopelink::TubeOrientation::reference(*m_smoothedAcceleration);
+    }
+    catch (const scopelink::OrientationError &error)
+    {
+        LOGF_ERROR("%s", error.what());
+        OrientationReferenceSP.setState(IPS_ALERT);
+
+        return;
+    }
+
+    m_orientationReference = reference;
+
+    for (size_t axis = 0; axis < 3; axis++)
+        OrientationReferenceNP[axis].setValue(reference[axis]);
+
+    OrientationReferenceNP.setState(IPS_OK);
+    OrientationReferenceNP.apply();
+    saveConfig(true, OrientationReferenceNP.getName());
+
+    LOGF_INFO("The tube is now taken to be level and not rolled where the accelerometer reads up as "
+              "(%.3f, %.3f, %.3f).",
+              reference[0], reference[1], reference[2]);
+
+    OrientationReferenceSP.setState(IPS_OK);
+    publishOrientation();
+}
+
+void ScopeLink::clearOrientationReference()
+{
+    m_orientationReference.reset();
+
+    for (size_t axis = 0; axis < 3; axis++)
+        OrientationReferenceNP[axis].setValue(0);
+
+    OrientationReferenceNP.setState(IPS_IDLE);
+    OrientationReferenceNP.apply();
+    saveConfig(true, OrientationReferenceNP.getName());
+
+    LOG_INFO("The orientation reference was cleared. The sensor module is taken to be fitted as designed: Z "
+             "along the optical axis towards the sky, Y towards the ground with the tube level.");
+
+    OrientationReferenceSP.setState(IPS_OK);
+    publishOrientation();
+}
+
+void ScopeLink::adoptOrientationReference()
+{
+    scopelink::TubeOrientation::Vector stored = { OrientationReferenceNP[0].getValue(),
+                                                  OrientationReferenceNP[1].getValue(),
+                                                  OrientationReferenceNP[2].getValue() };
+
+    const bool none = (stored[0] == 0) && (stored[1] == 0) && (stored[2] == 0);
+
+    if (!none && scopelink::TubeOrientation::isUsable(stored))
+    {
+        const double length = std::sqrt((stored[0] * stored[0]) + (stored[1] * stored[1]) + (stored[2] * stored[2]));
+
+        for (double &axis : stored)
+            axis /= length;
+
+        m_orientationReference = stored;
+    }
+    else
+    {
+        // A hand edited reference that is not a direction, or is one no module fitted along the tube can
+        // read while level, is dropped rather than squared up into something that was never measured.
+        if (!none)
+            LOG_WARN("The saved orientation reference is not one a level tube can read, so it is ignored.");
+
+        m_orientationReference.reset();
+        stored = { 0, 0, 0 };
+    }
+
+    for (size_t axis = 0; axis < 3; axis++)
+        OrientationReferenceNP[axis].setValue(stored[axis]);
+
+    OrientationReferenceNP.setState(m_orientationReference ? IPS_OK : IPS_IDLE);
 }
 
 void ScopeLink::publishFans(const scopelink::Status &status)
@@ -1420,13 +1821,81 @@ void ScopeLink::publishFans(const scopelink::Status &status)
     FanStateSP.setState(IPS_OK);
     FanStateSP.apply();
 
-    if (m_device->capabilities().hasTemperatureSensor)
+    if (m_device->capabilities().hasMirrorTemperature)
     {
         FanTargetNP[0].setValue(status.fanATargetDT / 50.0);
         FanTargetNP[1].setValue(status.fanBTargetDT / 50.0);
         FanTargetNP.setState(IPS_OK);
         FanTargetNP.apply();
     }
+}
+
+void ScopeLink::labelOutputs()
+{
+    // The element names stay AUX_1 and AUX_2 whatever the outputs are called, so a script that switches
+    // them by name goes on working after they are renamed
+    for (int output = 0; output < 2; output++)
+        AuxPowerSP[output].setLabel(OutputNamesTP[output].getText());
+
+    // A heater goes by the same name: the name is for what is plugged in, not for what the output runs as
+    for (size_t index = 0; index < m_heaterOutputs.size(); index++)
+    {
+        const char *name = OutputNamesTP[m_heaterOutputs[index]].getText();
+
+        DewHeaterNP[index].setLabel(name);
+        DewHeaterAutoSP[index].setLabel(name);
+        DewHeaterLP[index].setLabel(name);
+    }
+}
+
+void ScopeLink::applyOutputNames()
+{
+    labelOutputs();
+
+    // Only where defineHardwareProperties has them on show: until then, it labels them as it defines them
+    if (isConnected() && !m_bootloaderOnly)
+    {
+        deleteProperty(AuxPowerSP.getName());
+        defineProperty(AuxPowerSP);
+
+        if (!m_heaterOutputs.empty())
+        {
+            deleteProperty(DewHeaterNP.getName());
+            deleteProperty(DewHeaterAutoSP.getName());
+            deleteProperty(DewHeaterLP.getName());
+            defineProperty(DewHeaterNP);
+            defineProperty(DewHeaterAutoSP);
+            defineProperty(DewHeaterLP);
+        }
+    }
+}
+
+void ScopeLink::publishDewHeaters(const scopelink::Status &status)
+{
+    bool fallback = false;
+
+    for (size_t index = 0; index < m_heaterOutputs.size(); index++)
+    {
+        const int output       = m_heaterOutputs[index];
+        const bool automatic   = status.powerOutputIsAutomatic(output);
+        const bool noDewPoint  = status.powerOutputIsInFallback(output);
+
+        DewHeaterNP[index].setValue(status.powerOutputDuty(output));
+        DewHeaterAutoSP[index].setState(automatic ? ISS_ON : ISS_OFF);
+        DewHeaterLP[index].setState(!automatic ? IPS_IDLE : (noDewPoint ? IPS_BUSY : IPS_OK));
+
+        fallback = fallback || noDewPoint;
+    }
+
+    DewHeaterNP.setState(IPS_OK);
+    DewHeaterNP.apply();
+
+    DewHeaterAutoSP.setState(IPS_OK);
+    DewHeaterAutoSP.apply();
+
+    // Amber as a whole while a heater on automatic has no dew point, which is the one state worth a look
+    DewHeaterLP.setState(fallback ? IPS_BUSY : IPS_OK);
+    DewHeaterLP.apply();
 }
 
 void ScopeLink::publishPower(const scopelink::Status &status)
@@ -1437,6 +1906,9 @@ void ScopeLink::publishPower(const scopelink::Status &status)
     AuxPowerSP[1].setState(status.powerSwitch2State ? ISS_ON : ISS_OFF);
     AuxPowerSP.setState(IPS_OK);
     AuxPowerSP.apply();
+
+    if (!m_heaterOutputs.empty())
+        publishDewHeaters(status);
 
     if (capabilities.hasUsbHub)
     {
@@ -1824,6 +2296,38 @@ IPState ScopeLink::moveCap(CapTarget target)
     return IPS_BUSY;
 }
 
+bool ScopeLink::abortCap()
+{
+    if (!isReady() || !hasUsableFlap())
+    {
+        LOG_ERROR("There is no front flap to stop.");
+        return false;
+    }
+
+    try
+    {
+        driveFlap(scopelink::function::Halt);
+        m_device->refreshStatus();
+    }
+    catch (const std::exception &error)
+    {
+        // Reported rather than swallowed, as the focuser's and the rotator's aborts are.
+        LOGF_ERROR("The controller did not accept the stop: %s", error.what());
+        return false;
+    }
+
+    // Nothing is being followed any more. Idle rather than a verdict: the next sample says whether the flap
+    // stopped at an end or part way, the way it does for a flap found where it is at connect.
+    m_capTarget = CapTarget::None;
+    CapParkSP.reset();
+    CapParkSP.setState(IPS_IDLE);
+    CapParkSP.apply();
+
+    LOG_INFO("Front flap stopped.");
+
+    return true;
+}
+
 void ScopeLink::driveFocuser(uint8_t subFunction, int position)
 {
     if (commandsFunctions())
@@ -1870,6 +2374,22 @@ void ScopeLink::driveFlap(uint8_t subFunction)
         m_device->haltMotor(motorId);
     else
         m_device->moveMotor(motorId, (subFunction == scopelink::function::Close) ? 0 : m_flapTravel);
+}
+
+const char *ScopeLink::motionName(scopelink::MotorDirection direction)
+{
+    // Fixed words rather than a sentence: a client reads them, and they are what the status frame says.
+    switch (direction)
+    {
+        case scopelink::MotorDirection::Clockwise:
+            return "Clockwise";
+
+        case scopelink::MotorDirection::CounterClockwise:
+            return "Counterclockwise";
+
+        default:
+            return "Halted";
+    }
 }
 
 const char *ScopeLink::flapStateName(scopelink::FlapState state)
@@ -2144,8 +2664,106 @@ bool ScopeLink::ISNewNumber(const char *dev, const char *name, double values[], 
         return true;
     }
 
+    // A duty set by hand, which also takes a heater off automatic control - the controller's own rule
+    if (DewHeaterNP.isNameMatch(name))
+    {
+        bool accepted = true;
+
+        // Refused rather than clamped: a duty of 150 must not quietly become a heater at full power, taken
+        // off automatic control on the way
+        for (int i = 0; i < n; i++)
+        {
+            if (!std::isfinite(values[i]) || (values[i] < 0) || (values[i] > 100))
+            {
+                LOGF_ERROR("%g %% is not a duty a dew heater can run at: it takes 0 to 100 %%.", values[i]);
+                DewHeaterNP.setState(IPS_ALERT);
+                DewHeaterNP.apply();
+
+                return true;
+            }
+        }
+
+        try
+        {
+            for (int i = 0; i < n; i++)
+            {
+                for (size_t index = 0; index < DewHeaterNP.size(); index++)
+                {
+                    if (!DewHeaterNP[index].isNameMatch(names[i]))
+                        continue;
+
+                    const int output = m_heaterOutputs[index];
+                    const int duty   = static_cast<int>(std::lround(values[i]));
+
+                    if (!m_device->setPowerOutputDuty(output, duty))
+                    {
+                        LOGF_ERROR("The controller refused a duty for %s. Output %d may no longer be a dew "
+                                   "heater; reconnect to pick up its configuration.",
+                                   OutputNamesTP[output].getText(), output + 1);
+                        accepted = false;
+                    }
+                }
+            }
+
+            publishDewHeaters(m_device->refreshStatus());
+        }
+        catch (const std::exception &error)
+        {
+            LOGF_ERROR("The controller did not accept the dew heater duty: %s", error.what());
+            accepted = false;
+        }
+
+        DewHeaterNP.setState(accepted ? IPS_OK : IPS_ALERT);
+        DewHeaterNP.apply();
+
+        return true;
+    }
+
+    // Read only to a client, like the orientation reference below; what arrives here is the configuration
+    // file being loaded, before there is a controller to be ready. identify() takes the offset from it.
+    if (RotatorOffsetNP.isNameMatch(name))
+    {
+        RotatorOffsetNP.update(values, names, n);
+        RotatorOffsetNP.apply();
+
+        return true;
+    }
+
+    // Read only to a client; what arrives here is the configuration file being loaded, which happens before
+    // there is a controller to be ready. Checked the same way a hand edit of that file would need to be.
+    // Once it has been published read only, libindi refuses a configuration file loaded into it later, which
+    // is what is wanted: by then the reference may have been set or cleared since.
+    if (OrientationReferenceNP.isNameMatch(name))
+    {
+        OrientationReferenceNP.update(values, names, n);
+        adoptOrientationReference();
+        OrientationReferenceNP.apply();
+
+        return true;
+    }
+
     if (!isReady())
         return INDI::DefaultDevice::ISNewNumber(dev, name, values, names, n);
+
+    if (FaultClearNP.isNameMatch(name))
+    {
+        // Taken from the values rather than through update(): the number is an instruction, not a setting
+        // to keep, and the property goes back to showing what was last cleared either way.
+        const double code = (n > 0) ? values[0] : -1;
+
+        if (!std::isfinite(code) || (code < 0) || (code > 65535) || (code != std::floor(code)))
+        {
+            LOGF_ERROR("%g is not a fault number.", code);
+            FaultClearNP.setState(IPS_ALERT);
+            FaultClearNP.apply();
+
+            return true;
+        }
+
+        clearFault(static_cast<int>(code));
+
+        return true;
+    }
 
     if (LightIntensityNP.isNameMatch(name))
     {
@@ -2244,22 +2862,6 @@ bool ScopeLink::ISNewSwitch(const char *dev, const char *name, ISState *states, 
         return true;
     }
 
-    if (DeveloperSP.isNameMatch(name))
-    {
-        DeveloperSP.update(states, names, n);
-        DeveloperSP.setState(IPS_OK);
-        DeveloperSP.apply();
-
-        if (DeveloperSP[0].getState() == ISS_ON)
-            defineDeveloperProperties();
-        else
-            deleteDeveloperProperties();
-
-        saveConfig(true, DeveloperSP.getName());
-
-        return true;
-    }
-
     // Deliberately ahead of the isReady() gate below: a controller sitting in its boot loader is never
     // ready, and installing firmware is the only thing that will make it so.
     if (FirmwareActionSP.isNameMatch(name))
@@ -2313,6 +2915,16 @@ bool ScopeLink::ISNewSwitch(const char *dev, const char *name, ISState *states, 
 
         CapParkSP.setState(result);
         CapParkSP.apply();
+
+        return true;
+    }
+
+    if (CapAbortSP.isNameMatch(name))
+    {
+        CapAbortSP.update(states, names, n);
+        CapAbortSP.reset();
+        CapAbortSP.setState(abortCap() ? IPS_OK : IPS_ALERT);
+        CapAbortSP.apply();
 
         return true;
     }
@@ -2378,12 +2990,22 @@ bool ScopeLink::ISNewSwitch(const char *dev, const char *name, ISState *states, 
 
     if (AuxPowerSP.isNameMatch(name))
     {
+        const bool wasOn[2] = { AuxPowerSP[0].getState() == ISS_ON, AuxPowerSP[1].getState() == ISS_ON };
+
         AuxPowerSP.update(states, names, n);
 
         try
         {
+            // Only the outputs that changed. Sending both, as this did, was harmless while both were
+            // switches; a dew heater takes "off" as a manual duty of nothing, so switching one output would
+            // have taken the other one, a heater on automatic that happened to read 0 %, off automatic.
             for (int index = 0; index < 2; index++)
-                m_device->setPowerSwitch(index, AuxPowerSP[index].getState() == ISS_ON);
+            {
+                const bool on = AuxPowerSP[index].getState() == ISS_ON;
+
+                if (on != wasOn[index])
+                    m_device->setPowerSwitch(index, on);
+            }
 
             m_device->refreshStatus();
             AuxPowerSP.setState(IPS_OK);
@@ -2395,6 +3017,73 @@ bool ScopeLink::ISNewSwitch(const char *dev, const char *name, ISState *states, 
         }
 
         AuxPowerSP.apply();
+
+        return true;
+    }
+
+    if (DewHeaterAutoSP.isNameMatch(name))
+    {
+        std::vector<bool> wasOn;
+
+        for (size_t index = 0; index < DewHeaterAutoSP.size(); index++)
+            wasOn.push_back(DewHeaterAutoSP[index].getState() == ISS_ON);
+
+        DewHeaterAutoSP.update(states, names, n);
+
+        bool accepted = true;
+
+        try
+        {
+            for (size_t index = 0; index < DewHeaterAutoSP.size(); index++)
+            {
+                const bool on    = DewHeaterAutoSP[index].getState() == ISS_ON;
+                const int output = m_heaterOutputs[index];
+
+                if (on == wasOn[index])
+                    continue;
+
+                // Taken off automatic control, a heater holds the duty it was running at - the same as
+                // the Windows driver, and what somebody switching automatic off means
+                const bool taken = on ? m_device->setPowerOutputAutomatic(output)
+                                   : m_device->setPowerOutputDuty(output, m_device->status().powerOutputDuty(output));
+
+                if (!taken)
+                {
+                    LOGF_ERROR("The controller refused automatic dew control for %s. Output %d may no longer "
+                               "be a dew heater; reconnect to pick up its configuration.",
+                               OutputNamesTP[output].getText(), output + 1);
+                    accepted = false;
+                }
+            }
+
+            publishDewHeaters(m_device->refreshStatus());
+        }
+        catch (const std::exception &error)
+        {
+            LOGF_ERROR("The controller did not accept the dew heater command: %s", error.what());
+            accepted = false;
+        }
+
+        DewHeaterAutoSP.setState(accepted ? IPS_OK : IPS_ALERT);
+        DewHeaterAutoSP.apply();
+
+        return true;
+    }
+
+    if (OrientationReferenceSP.isNameMatch(name))
+    {
+        OrientationReferenceSP.update(states, names, n);
+
+        const int action = OrientationReferenceSP.findOnSwitchIndex();
+
+        OrientationReferenceSP.reset();
+
+        if (action == 0)
+            setOrientationReference();
+        else if (action == 1)
+            clearOrientationReference();
+
+        OrientationReferenceSP.apply();
 
         return true;
     }
@@ -2572,6 +3261,50 @@ bool ScopeLink::ISNewText(const char *dev, const char *name, char *texts[], char
         return true;
     }
 
+    if (OutputNamesTP.isNameMatch(name))
+    {
+        // Checked before anything is taken, so that a request refused for one name leaves both as they were
+        for (int i = 0; i < n; i++)
+        {
+            const std::string offered = trimmed(texts[i]);
+
+            if (characters(offered) > MaxOutputNameLength)
+            {
+                LOGF_ERROR("'%s' is too long for a power output: a name can have at most %d characters.",
+                           offered.c_str(), static_cast<int>(MaxOutputNameLength));
+                OutputNamesTP.setState(IPS_ALERT);
+                OutputNamesTP.apply();
+
+                return true;
+            }
+        }
+
+        const std::string before[2] = { OutputNamesTP[0].getText(), OutputNamesTP[1].getText() };
+
+        OutputNamesTP.update(texts, names, n);
+
+        // Trimmed, and a blank one is the output's number again
+        for (int output = 0; output < 2; output++)
+        {
+            const std::string offered = trimmed(OutputNamesTP[output].getText());
+
+            OutputNamesTP[output].setText(offered.empty() ? defaultOutputName(output) : offered);
+        }
+
+        OutputNamesTP.setState(IPS_OK);
+        OutputNamesTP.apply();
+
+        // Every connection reads the configuration back, which offers the names already in use. Relabelling
+        // then would redefine the outputs for nothing and move them to the bottom of the tab.
+        if ((before[0] != OutputNamesTP[0].getText()) || (before[1] != OutputNamesTP[1].getText()))
+        {
+            applyOutputNames();
+            saveConfig(true, OutputNamesTP.getName());
+        }
+
+        return true;
+    }
+
     return INDI::DefaultDevice::ISNewText(dev, name, texts, names, n);
 }
 
@@ -2582,11 +3315,12 @@ bool ScopeLink::saveConfigItems(FILE *fp)
     RI::saveConfigItems(fp);
 
     RotatorOffsetNP.save(fp);
+    OrientationReferenceNP.save(fp);
     StepMultiplierNP.save(fp);
-    DeveloperSP.save(fp);
     SimulatedGenerationSP.save(fp);
     ParametersFileTP.save(fp);
     FirmwareFileTP.save(fp);
+    OutputNamesTP.save(fp);
     CalibrationStepNP.save(fp);
     LightIntensityNP.save(fp);
 

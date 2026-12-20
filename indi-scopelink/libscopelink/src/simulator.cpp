@@ -93,6 +93,11 @@ SimulatedController::SimulatedController(int hardwareMajor, int interfaceMinor)
         m_didLength[identifier.id()] = identifier.length();
     }
 
+    // From interface 1.2 the identifier names the sensor module rather than saying whether the infrared
+    // sensor is fitted, and the module with every sensor on it is the one that exercises every reading.
+    if (m_capabilities.hasSensorModuleStatus)
+        m_dids[Capabilities::SensorModuleDid] = Capabilities::SensorModuleWithHumidity;
+
     // As many motors as this controller drives, each starting where its own learnt position identifier
     // says. value(), not m_dids[], so that asking about a motor this generation does not have does not
     // create the identifier and start answering for it.
@@ -119,6 +124,8 @@ SimulatedController::SimulatedController(int hardwareMajor, int interfaceMinor)
     // Last, because it is taken from the identifiers seeded above: a controller starts by reading its
     // configuration, and what it reads is what it drives from until it is restarted.
     m_running = storedRoles();
+
+    startPowerOutputs();
 
     m_lastTick = now();
 }
@@ -174,8 +181,14 @@ Frame SimulatedController::handle(const Frame &request)
 
         case command::PowerSwitch:
             if (payload.size() > 1)
-                m_power[payload[0] & 1] = payload[1] != 0;
+                switchPowerOutput(payload[0] & 1, payload[1] != 0);
             return frame(commandId, Frame{ 1 });
+
+        // Interface 1.3 onwards, and refused before it the way an unknown command is
+        case command::PowerOutputDuty:
+            if (m_capabilities.hasPowerOutputModes)
+                return powerOutputCommand(payload);
+            break;
 
         case command::Reset:
             // The one thing a restart does that is worth modelling: the configuration is read again, so
@@ -183,17 +196,22 @@ Frame SimulatedController::handle(const Frame &request)
             // Nothing else is reset - the motors keep their positions, which is close enough to a real
             // controller that reads its learnt positions back out of the same memory.
             m_running = storedRoles();
+            startPowerOutputs();
             return frame(commandId, Frame{ 1 });
 
         case command::EepromStatistics:
             return frame(commandId, Frame{ 0, 12, 0, 5, 0, 3, 0, 2, 0, 1, 0, 1, 0, 0, 0x2f, 0x1a });
 
         case command::ReadDtc:
+            // As the firmware's DiagReq_GetFaultData: the request is the routine id and nothing else, and
+            // a request of any other length is answered with an empty payload.
+            if (payload.size() != 1)
+                return frame(commandId, Frame{});
+
             return frame(commandId, faultPayload());
 
         case command::ClearDtc:
-            m_faults.clear();
-            return frame(commandId, Frame{ 1, 0, 0 });
+            return clearFaults(payload);
 
         default:
             break;
@@ -267,7 +285,7 @@ Frame SimulatedController::statusPayload() const
     Frame payload;
 
     put16(payload, 12100);                    //  4 supply voltage
-    put16(payload, 4980);                     //  6 IR sensor supply
+    put16(payload, 4980);                     //  6 sensor module supply
     put16(payload, m_fanOn[0] ? 11800u : 0u); //  8 fan A
     put16(payload, m_fanOn[1] ? 11750u : 0u); // 10 fan B
     put16(payload, 42);                       // 12 controller temperature
@@ -281,8 +299,8 @@ Frame SimulatedController::statusPayload() const
 
     put16(payload, static_cast<unsigned>(value(0x0202))); // 22 fan A target dT
     put16(payload, static_cast<unsigned>(value(0x0212))); // 24 fan B target dT
-    put16(payload, 14650);                                // 26 ambient, 20.0 C in 1/50 K
-    put16(payload, 14400);                                // 28 mirror, 15.0 C in 1/50 K
+    put16(payload, 14658);                                // 26 ambient, 20.01 C in 1/50 K
+    put16(payload, 14408);                                // 28 mirror, 15.01 C in 1/50 K
 
     // Six bytes each from offset 30, as many as this controller drives. A third motor pushes everything
     // below six bytes further along, which is the whole of generation 4's difference here.
@@ -293,8 +311,14 @@ Frame SimulatedController::statusPayload() const
         put32(payload, static_cast<unsigned>(m_motors[index].position)); // 32, 38, 44
     }
 
-    payload.push_back(m_power[0] ? 1 : 0);
-    payload.push_back(m_power[1] ? 1 : 0);
+    // An on flag before interface 1.3, and the duty each output is running at from it
+    for (int output = 0; output < 2; output++)
+    {
+        if (m_capabilities.hasPowerOutputModes)
+            payload.push_back(static_cast<uint8_t>(powerOutputDuty(output)));
+        else
+            payload.push_back(m_power[output] ? 1 : 0);
+    }
 
     // The four digital inputs, which interface 1.1 dropped. Everything below moves four bytes forward on
     // a controller that does not send them, which is the whole of the layout difference between the two
@@ -322,7 +346,171 @@ Frame SimulatedController::statusPayload() const
     if (m_capabilities.hasConfigurableMotorRoles)
         payload.push_back(flapState());
 
+    // The sensor module, from interface 1.2: module, ambient source, humidity, dew point, three axes. What
+    // the module does not carry goes out as not available, as the firmware sends it.
+    if (m_capabilities.hasSensorModuleStatus)
+    {
+        const int module    = value(Capabilities::SensorModuleDid);
+        const bool humidity = module == Capabilities::SensorModuleWithHumidity;
+        const bool axes     = humidity || (module == Capabilities::SensorModuleWithoutInfrared);
+
+        payload.push_back(static_cast<uint8_t>(module));
+        payload.push_back(static_cast<uint8_t>(
+            humidity ? 2 : ((module == Capabilities::SensorModuleWithoutInfrared) ? 3 : ((module == 1) ? 1 : 0))));
+
+        put16(payload, humidity ? 455u : 0xFFFFu);   // 45.5 %RH
+        put16(payload, humidity ? 14058u : 0xFFFFu); // 8.01 C in 1/50 K
+        put16(payload, axes ? 0xFFF4u : 0x7FFFu);    // -12 mg
+        put16(payload, axes ? 34u : 0x7FFFu);        // 34 mg
+        put16(payload, axes ? 1000u : 0x7FFFu);      // 1 g, lying flat
+    }
+
+    // Interface 1.3: which outputs are heaters, which of those are automatic, which of those have no dew point
+    if (m_capabilities.hasPowerOutputModes)
+        payload.push_back(powerOutputModes());
+
     return payload;
+}
+
+void SimulatedController::startPowerOutputs()
+{
+    // value() rather than m_dids[], so that a controller before interface 1.3, which does not hold these
+    // identifiers, reads both outputs as switches and does not start answering for them.
+    const uint32_t mode[2]     = { 0x0900, 0x0902 };
+    const uint32_t startup[2]  = { 0x0901, 0x0903 };
+    const uint32_t control[2]  = { 0x0904, 0x0906 };
+
+    for (int output = 0; output < 2; output++)
+    {
+        m_heater[output]          = m_capabilities.hasPowerOutputModes && (value(mode[output]) == 1);
+        m_heaterDuty[output]      = value(startup[output]);
+        m_heaterAutomatic[output] = m_heater[output] && (value(control[output]) == 1);
+
+        m_heaterResumeAutomatic[output] = m_heaterAutomatic[output];
+        m_heaterResumeDuty[output]      = (m_heaterDuty[output] > 0) ? m_heaterDuty[output] : 100;
+
+        // A switch starts on when its power-up value is not zero
+        if (!m_heater[output] && m_capabilities.hasPowerOutputModes)
+            m_power[output] = m_heaterDuty[output] != 0;
+    }
+}
+
+void SimulatedController::switchPowerOutput(int output, bool on)
+{
+    if (!m_heater[output])
+    {
+        m_power[output] = on;
+        return;
+    }
+
+    // Off is a manual duty of nothing, and on goes back to whichever control the heater was last under
+    if (on)
+    {
+        m_heaterAutomatic[output] = m_heaterResumeAutomatic[output];
+        m_heaterDuty[output]      = m_heaterResumeDuty[output];
+    }
+    else
+    {
+        m_heaterResumeAutomatic[output] = m_heaterAutomatic[output];
+        m_heaterAutomatic[output]       = false;
+        m_heaterDuty[output]            = 0;
+    }
+}
+
+Frame SimulatedController::powerOutputCommand(const Frame &payload)
+{
+    if ((payload.size() < 2) || (payload[0] > 1))
+        return frame(command::PowerOutputDuty, Frame{ 0 });
+
+    const int output   = payload[0];
+    const uint8_t duty = payload[1];
+
+    // A switch takes nothing but off and on, written as 0 and 100
+    if (!m_heater[output])
+    {
+        if ((duty != 0) && (duty != 100))
+            return frame(command::PowerOutputDuty, Frame{ 0 });
+
+        m_power[output] = duty == 100;
+
+        return frame(command::PowerOutputDuty, Frame{ 1 });
+    }
+
+    if (duty == command::PowerOutputAutomatic)
+    {
+        m_heaterAutomatic[output]       = true;
+        m_heaterResumeAutomatic[output] = true;
+
+        return frame(command::PowerOutputDuty, Frame{ 1 });
+    }
+
+    if (duty > 100)
+        return frame(command::PowerOutputDuty, Frame{ 0 });
+
+    m_heaterAutomatic[output]       = false;
+    m_heaterResumeAutomatic[output] = false;
+    m_heaterDuty[output]            = duty;
+
+    if (duty > 0)
+        m_heaterResumeDuty[output] = duty;
+
+    return frame(command::PowerOutputDuty, Frame{ 1 });
+}
+
+int SimulatedController::powerOutputDuty(int output) const
+{
+    if (!m_heater[output])
+        return m_power[output] ? 100 : 0;
+
+    if (!m_heaterAutomatic[output])
+        return m_heaterDuty[output];
+
+    // Without a dew point the firmware runs the power-up duty, which is what the manual duty starts as
+    return powerOutputInFallback(output) ? value((output == 0) ? 0x0901 : 0x0903) : automaticDuty(output);
+}
+
+int SimulatedController::automaticDuty(int output) const
+{
+    // The status frame's own ambient and dew point, 20.01 C and 8.01 C, in the fiftieths of a kelvin the
+    // margins are held in. The curve is the firmware's: nothing at or above the start margin, the maximum at
+    // or below the full power margin, and in proportion between. The 5 % a period the firmware moves by on
+    // the way is not modelled - a simulated heater is at its duty as soon as it is asked.
+    const int margin  = 14658 - 14058;
+    const int start   = value(0x0910);
+    const int full    = value(0x0911);
+    const int maximum = value((output == 0) ? 0x0905 : 0x0907);
+
+    if (margin >= start)
+        return 0;
+
+    if ((margin <= full) || (start <= full))
+        return maximum;
+
+    return (maximum * (start - margin)) / (start - full);
+}
+
+bool SimulatedController::powerOutputInFallback(int output) const
+{
+    return m_heaterAutomatic[output] && (value(Capabilities::SensorModuleDid) != Capabilities::SensorModuleWithHumidity);
+}
+
+uint8_t SimulatedController::powerOutputModes() const
+{
+    uint8_t modes = 0;
+
+    for (int output = 0; output < 2; output++)
+    {
+        if (m_heater[output])
+            modes |= static_cast<uint8_t>(1u << output);
+
+        if (m_heaterAutomatic[output])
+            modes |= static_cast<uint8_t>(1u << (2 + output));
+
+        if (powerOutputInFallback(output))
+            modes |= static_cast<uint8_t>(1u << (4 + output));
+    }
+
+    return modes;
 }
 
 /**
@@ -499,10 +687,10 @@ int SimulatedController::defaultValue(uint32_t did)
         case 0x0301:
             return 8;
 
-        case 0x0302: // temperature sensor fitted
+        case 0x0302: // sensor module, which was "infrared sensor fitted" before interface 1.2
             return 1;
 
-        case 0x0500: // max voltage drop on the IR sensor supply
+        case 0x0500: // max voltage drop on the sensor module supply
             return 500;
 
         case 0x0600: // short to Vcc max voltage difference
@@ -519,6 +707,27 @@ int SimulatedController::defaultValue(uint32_t did)
 
         case 0x0701: // controller temperature error level
             return 85;
+
+        // The power outputs, from interface 1.3. Output 1 a dew heater under automatic control and output 2
+        // left a switch, which the firmware defaults both to: a simulated session has one of each to drive.
+        case 0x0900: // output 1 mode, a dew heater
+            return 1;
+
+        case 0x0901: // output 1 power-up duty
+            return 30;
+
+        case 0x0904: // output 1 control at power-up, automatic
+            return 1;
+
+        case 0x0905: // automatic maximum, each output
+        case 0x0907:
+            return 100;
+
+        case 0x0910: // automatic dew control start margin, 5 K in fiftieths
+            return 250;
+
+        case 0x0911: // full power margin, 1 K
+            return 50;
 
         default:
             return 0;
@@ -768,6 +977,30 @@ Frame SimulatedController::faultPayload() const
     }
 
     return payload;
+}
+
+Frame SimulatedController::clearFaults(const Frame &payload)
+{
+    // As the firmware's SM_DiagClear: a routine id and the number of one fault, which clears that fault,
+    // or 0xFFFF, which clears them all. The request is echoed back when something was cleared; anything
+    // else - a request of the wrong length, a fault that is not stored - is answered with nothing.
+    if (payload.size() != 3)
+        return frame(command::ClearDtc, Frame{});
+
+    const unsigned code = (static_cast<unsigned>(payload[1]) << 8) | payload[2];
+    const size_t before = m_faults.size();
+
+    const auto matches = [code](const StoredFault & fault)
+    {
+        return (code == 0xFFFF) || (fault.code == code);
+    };
+
+    m_faults.erase(std::remove_if(m_faults.begin(), m_faults.end(), matches), m_faults.end());
+
+    if (m_faults.size() == before)
+        return frame(command::ClearDtc, Frame{});
+
+    return frame(command::ClearDtc, payload);
 }
 
 uint8_t SimulatedController::activeFaultCount() const

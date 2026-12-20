@@ -79,7 +79,7 @@ bool Capabilities::isSupported(int hardwareMajor)
     return (hardwareMajor >= MinimumSupportedHardwareMajor) && (hardwareMajor <= MaximumSupportedHardwareMajor);
 }
 
-Capabilities Capabilities::of(const Identification &identification, int temperatureSensorFitted)
+Capabilities Capabilities::of(const Identification &identification, int sensorModule)
 {
     if (!isSupported(identification.hardwareMajor))
     {
@@ -100,19 +100,35 @@ Capabilities Capabilities::of(const Identification &identification, int temperat
     capabilities.hasSmartSwitchDiagnostics         = major > 2;
     capabilities.hasAuxVoltageMonitoring           = major > 2;
     capabilities.hasConfigurableTemperatureLimits  = major > 2;
-    capabilities.hasTemperatureSensorConfiguration = major > 2;
+    capabilities.hasSensorModuleConfiguration      = major > 2;
 
     capabilities.motorCount = capabilities.hasThirdMotor ? 3 : (capabilities.hasSecondMotor ? 2 : 1);
 
     capabilities.usbDownstreamPortCount      = capabilities.hasUsbHub ? ((major > 3) ? 6 : 2) : 0;
     capabilities.hasUsbPowerFailureReporting = capabilities.hasUsbHub && (major < 4);
 
-    // Only generation 3 records whether the sensor is fitted; on earlier generations it always is, and on
-    // a generation 3 controller that does not answer the identifier the sensor is assumed to be fitted.
-    capabilities.hasTemperatureSensor =
-        (!capabilities.hasTemperatureSensorConfiguration || (temperatureSensorFitted < 0)) ?
-            true :
-            (temperatureSensorFitted != 0);
+    // Only generation 3 onwards records what is fitted; on earlier generations the infrared sensor always
+    // is, and on a controller that does not answer the identifier it is assumed to be fitted. Every module
+    // measures the air; only the one without the infrared sensor goes without the mirror.
+    capabilities.sensorModule = capabilities.hasSensorModuleConfiguration ? sensorModule : -1;
+
+    const bool moduleKnown = capabilities.sensorModule >= 0;
+
+    capabilities.hasAmbientTemperature = !moduleKnown || (capabilities.sensorModule != SensorModuleNone);
+    capabilities.hasMirrorTemperature  = !moduleKnown
+                                        || ((capabilities.sensorModule != SensorModuleNone)
+                                            && (capabilities.sensorModule != SensorModuleWithoutInfrared));
+
+    // Interface 1.2 appended the module's own readings to the status frame
+    capabilities.hasSensorModuleStatus =
+        (identification.interfaceMajor > 1)
+        || ((identification.interfaceMajor == 1) && (identification.interfaceMinor >= 2));
+
+    capabilities.hasHumidity =
+        capabilities.hasSensorModuleStatus && (capabilities.sensorModule == SensorModuleWithHumidity);
+    capabilities.hasAcceleration = capabilities.hasSensorModuleStatus
+                                   && ((capabilities.sensorModule == SensorModuleWithHumidity)
+                                       || (capabilities.sensorModule == SensorModuleWithoutInfrared));
 
     // Interface 1.1 onwards. of() is handed the whole identification rather than the generation alone
     // exactly so that a capability can be taken from the firmware's interface version, for the ones the
@@ -126,11 +142,18 @@ Capabilities Capabilities::of(const Identification &identification, int temperat
     // the status frame and the freeze frame disagree about them, and it is outside this driver's range.
     capabilities.hasDigitalInputs = !capabilities.hasConfigurableMotorRoles;
 
+    // Interface 1.3 lets either auxiliary output run as a dew heater, on a controller that has them at all
+    capabilities.hasPowerOutputModes =
+        capabilities.hasPowerSwitches
+        && ((identification.interfaceMajor > 1)
+            || ((identification.interfaceMajor == 1) && (identification.interfaceMinor >= 3)));
+
     // Built up in the order the frame is laid out rather than looked up per generation, because there is
     // no longer a generation whose length can be read off its number - and there is now a length that
     // belongs to no generation at all. The four measured lengths fall out of this: 44, 56, 60 and 65 for
     // generations 1 to 4. So does the fifth, a generation 3 controller on interface 1.1, which loses four
-    // bytes of digital inputs and gains the flap state: 57.
+    // bytes of digital inputs and gains the flap state: 57. Interface 1.2 appends twelve bytes of sensor
+    // module readings, which makes generation 4 77, and interface 1.3 one byte of power output modes: 78.
     //
     // Reading these off the generation alone is what this replaced, and it was not a near miss. A 1.1
     // controller sends 57 where the old arithmetic expected 60, so Status::parse refused every frame it
@@ -146,7 +169,9 @@ Capabilities Capabilities::of(const Identification &identification, int temperat
                                      + 8 // flat box, system load, fault counts, I2C errors
                                      + static_cast<size_t>(capabilities.usbDownstreamPortCount)
                                      + (capabilities.hasUsbPowerFailureReporting ? 2u : 0u)
-                                     + (capabilities.hasConfigurableMotorRoles ? 1u : 0u);
+                                     + (capabilities.hasConfigurableMotorRoles ? 1u : 0u)
+                                     + (capabilities.hasSensorModuleStatus ? 12u : 0u) // the sensor module
+                                     + (capabilities.hasPowerOutputModes ? 1u : 0u);   // power output modes
 
     // The same construction for the freeze frame, in the order Fault::buildSnapshotFields names its
     // fields. Two of these lengths are measured: a controller with one stored fault answers the fault
@@ -188,6 +213,14 @@ MotorReading Status::motor(int index) const
         return {};
 
     return motors[static_cast<size_t>(index)];
+}
+
+int Status::powerOutputDuty(int output) const
+{
+    if ((output < 0) || (output >= PowerOutputCount))
+        return 0;
+
+    return powerOutputDuties[static_cast<size_t>(output)];
 }
 
 bool Status::usbPowerActive(int port) const
@@ -289,10 +322,20 @@ Status Status::parse(const Frame &frame, const Capabilities &capabilities)
 
     size_t at = 30 + (6 * static_cast<size_t>(capabilities.motorCount));
 
+    // An on flag before interface 1.3 and a duty from it, a switch reading 0 or 100. Either way not zero is
+    // on, which is what keeps the two flags right about a heater.
     if (capabilities.hasPowerSwitches)
     {
         status.powerSwitch1State = byte_order::toBool(frame, at);
         status.powerSwitch2State = byte_order::toBool(frame, at + 1);
+
+        for (int output = 0; output < Status::PowerOutputCount; output++)
+        {
+            const int raw = byte_order::toByte(frame, at + static_cast<size_t>(output));
+
+            status.powerOutputDuties[static_cast<size_t>(output)] =
+                capabilities.hasPowerOutputModes ? raw : ((raw != 0) ? 100 : 0);
+        }
 
         at += 2;
     }
@@ -335,7 +378,40 @@ Status Status::parse(const Frame &frame, const Capabilities &capabilities)
     // until both have arrived. Earlier interfaces have one flap motor and no sequence, so this stays
     // Unknown and the flap is read off that motor.
     if (capabilities.hasConfigurableMotorRoles)
+    {
         status.flapState = static_cast<FlapState>(byte_order::toByte(frame, at));
+
+        at += 1;
+    }
+
+    // The sensor module. Ambient and mirror temperature are not repeated here: they stay where every
+    // generation has them, filtered the way the fans see them.
+    if (capabilities.hasSensorModuleStatus)
+    {
+        status.sensorModule  = byte_order::toByte(frame, at);
+        status.ambientSource = byte_order::toByte(frame, at + 1);
+
+        status.humidityRaw = static_cast<int>(byte_order::toUInt(frame, at + 2, 2));
+        status.humidityValid =
+            (status.humidityRaw != HumidityNotAvailableRaw) && (status.humidityRaw <= MaximumHumidityRaw);
+
+        status.dewPointRaw   = static_cast<int>(byte_order::toUInt(frame, at + 4, 2));
+        status.dewPointValid = isTemperaturePlausible(status.dewPointRaw);
+
+        status.accelerationX     = byte_order::toInt(frame, at + 6, 2);
+        status.accelerationY     = byte_order::toInt(frame, at + 8, 2);
+        status.accelerationZ     = byte_order::toInt(frame, at + 10, 2);
+        status.accelerationValid = (status.accelerationX != AccelerationNotAvailableRaw)
+                                   && (status.accelerationY != AccelerationNotAvailableRaw)
+                                   && (status.accelerationZ != AccelerationNotAvailableRaw);
+
+        at += 12;
+    }
+
+    // Which outputs are dew heaters, which of those are under automatic control, and which of those have no
+    // dew point and run their power-up duty
+    if (capabilities.hasPowerOutputModes)
+        status.powerOutputModes = byte_order::toByte(frame, at);
 
     return status;
 }
@@ -353,19 +429,21 @@ void Device::open()
 
     m_identification = Identification::read(m_protocol);
 
-    // The capability set decides how every later frame is parsed, so the sensor identifier is read before
-    // anything is derived from it. A generation that does not hold it is not asked.
-    int temperatureSensorFitted = -1;
+    // The capability set decides how every later frame is parsed, so the sensor module identifier is read
+    // before anything is derived from it. A generation that does not hold it is not asked.
+    int sensorModule = -1;
 
     if (m_identification.hardwareMajor > 2)
-        temperatureSensorFitted = tryReadConfigurationByte(Capabilities::TemperatureSensorFittedDid);
+        sensorModule = tryReadConfigurationByte(Capabilities::SensorModuleDid);
 
-    m_capabilities = Capabilities::of(m_identification, temperatureSensorFitted);
+    m_capabilities = Capabilities::of(m_identification, sensorModule);
     m_identified   = true;
 
-    if (!m_capabilities.hasTemperatureSensor)
-        log("connect",
-            "The controller reports no temperature sensor fitted, so the temperature readings are not offered");
+    if (!m_capabilities.hasAmbientTemperature)
+        log("connect", "The controller reports no sensor module fitted, so the temperature readings are not offered");
+    else if (!m_capabilities.hasMirrorTemperature)
+        log("connect", "The controller reports a sensor module without the infrared sensor, so the mirror temperature "
+                       "is not offered");
 
     sendRtcTimestamp();
 
@@ -619,6 +697,34 @@ void Device::setPowerSwitch(int index, bool on)
 {
     m_protocol.transact(command::PowerSwitch, Frame{ static_cast<uint8_t>(index), static_cast<uint8_t>(on ? 1 : 0) },
                         5);
+}
+
+/** @brief Sends one power output duty request and reports whether the controller took it. */
+static bool requestPowerOutputDuty(Protocol &protocol, int index, uint8_t duty)
+{
+    const Frame response =
+        protocol.transact(command::PowerOutputDuty, Frame{ static_cast<uint8_t>(index), duty }, 5);
+
+    return byte_order::toByte(response, 4) == 1;
+}
+
+bool Device::setPowerOutputDuty(int index, int percent)
+{
+    if ((index < 0) || (index >= Status::PowerOutputCount))
+        throw CommunicationError("There is no power output " + std::to_string(index + 1) + ".");
+
+    if ((percent < 0) || (percent > 100))
+        throw CommunicationError("A dew heater duty of " + std::to_string(percent) + " percent is outside 0 to 100.");
+
+    return requestPowerOutputDuty(m_protocol, index, static_cast<uint8_t>(percent));
+}
+
+bool Device::setPowerOutputAutomatic(int index)
+{
+    if ((index < 0) || (index >= Status::PowerOutputCount))
+        throw CommunicationError("There is no power output " + std::to_string(index + 1) + ".");
+
+    return requestPowerOutputDuty(m_protocol, index, command::PowerOutputAutomatic);
 }
 
 /** @brief Sends a request whose whole answer is one byte saying whether the controller accepted it. */

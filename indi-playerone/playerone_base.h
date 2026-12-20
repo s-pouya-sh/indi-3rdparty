@@ -31,11 +31,16 @@
 #include <mutex>
 #include <condition_variable>
 #include <atomic>
+#include <optional>
 
 #include <indiccd.h>
 #include <inditimer.h>
 
 class SingleWorker;
+namespace INDI
+{
+class ElapsedTimer;
+}
 class POABase : public INDI::CCD
 {
     public:
@@ -91,17 +96,26 @@ class POABase : public INDI::CCD
 
     protected:
         INDI::SingleThreadPool mWorker;
+        std::atomic_bool mWorkerStopPending {false};
         std::mutex mExposureMutex;
         std::condition_variable mExposureWakeup;
+        std::atomic<uint64_t> mExposureGeneration {0};
+        std::atomic<uint64_t> mFailedExposureGeneration {0};
         // Target streaming exposure (s), published from the main thread so the
         // streaming worker thread never touches the STREAMING_EXPOSURE widget directly.
         std::atomic<double> mStreamExposureS { 0.1 };
+        std::atomic<POAErrors> mStreamStopResult { POA_OK };
         void workerStreamVideo(const std::atomic_bool &isAbortToQuit);
         void workerBlinkExposure(const std::atomic_bool &isAbortToQuit, int blinks, float duration);
-        void workerExposure(const std::atomic_bool &isAbortToQuit, float duration);
+        void workerExposure(const std::atomic_bool &isAbortToQuit, float duration, uint64_t generation);
+        bool waitForImageReady(const std::atomic_bool &isAbortToQuit, float duration,
+                               INDI::ElapsedTimer &timer, uint64_t generation);
+        bool stopWorker(std::chrono::milliseconds timeout);
+        void publishExposureFailure();
+        static bool exposureTimedOut(float duration, int64_t elapsedMs);
 
         /** Get image from CCD and send it to client */
-        int grabImage(float duration);
+        int grabImage(float duration, const std::atomic_bool &isAbortToQuit);
 
     protected:
         double mTargetTemperature;
@@ -109,12 +123,17 @@ class POABase : public INDI::CCD
         INDI::Timer mTimerTemperature;
         void temperatureTimerTimeout();
 
-        /** Timers for NS/WE guiding */
-        INDI::Timer mTimerNS;
-        INDI::Timer mTimerWE;
+        struct GuideAxis
+        {
+            INDI::Timer timer;
+            std::optional<POAConfig> direction;
+            bool stopping {false};
+        };
+        GuideAxis mGuideNS;
+        GuideAxis mGuideWE;
 
-        IPState guidePulse(INDI::Timer &timer, float ms, POAConfig dir);
-        void stopGuidePulse(INDI::Timer &timer);
+        IPState guidePulse(GuideAxis &axis, uint32_t ms, POAConfig dir);
+        bool stopGuidePulse(GuideAxis &axis, bool retry = true);
 
         /** Get initial parameters from camera */
         void setupParams();

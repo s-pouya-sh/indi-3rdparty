@@ -16,7 +16,9 @@
 
 #include "scopelink/device.h"
 #include "scopelink/faults.h"
+#include "scopelink/filter.h"
 #include "scopelink/firmware.h"
+#include "scopelink/orientation.h"
 #include "scopelink/parameters.h"
 #include "scopelink/protocol.h"
 #include "scopelink/roles.h"
@@ -32,6 +34,7 @@
 
 #include <chrono>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -163,23 +166,68 @@ class ScopeLink : public INDI::DefaultDevice, public INDI::FocuserInterface, pub
 
         void defineHardwareProperties();
         void deleteHardwareProperties();
-        void defineDeveloperProperties();
-        void deleteDeveloperProperties();
 
         // Poll --------------------------------------------------------------------------------------
 
         void publishTelemetry(const scopelink::Status &status);
+
+        /** @brief Humidity, dew point and the margin above it, and the accelerometer, all smoothed. */
+        void publishSensorModule(const scopelink::Status &status);
+
+        /** @brief Altitude and roll, from the acceleration publishSensorModule() has just smoothed. */
+        void publishOrientation();
+
         void publishFocuser(const scopelink::Status &status);
         void publishRotator(const scopelink::Status &status);
         void publishCap(const scopelink::Status &status);
         void publishLightBox(const scopelink::Status &status);
         void publishFans(const scopelink::Status &status);
         void publishPower(const scopelink::Status &status);
+        void publishDewHeaters(const scopelink::Status &status);
         void publishCalibration(const scopelink::Status &status);
+
+        /**
+         * Labels the power outputs' controls with the names in OutputNamesTP, and defines them again if they
+         * are on show: a label is part of a property's definition, so a client only sees it change that way.
+         */
+        void applyOutputNames();
+
+        /** Labels the power outputs' controls with the names in OutputNamesTP, without defining them. */
+        void labelOutputs();
+
+        // Orientation reference ---------------------------------------------------------------------------
+
+        /**
+         * @brief Takes the smoothed acceleration now as the tube standing level and not rolled.
+         *
+         * Refused while the reading is not gravity alone, or is not one a module fitted with Z along the
+         * tube can read while level - see scopelink::TubeOrientation::reference().
+         */
+        void setOrientationReference();
+
+        /** @brief Forgets the reference, going back to the module's design axes. */
+        void clearOrientationReference();
+
+        /**
+         * @brief Takes the reference out of OrientationReferenceNP, where the configuration file put it.
+         *
+         * A vector of zeros is no reference. Anything else that is not usable is dropped rather than squared
+         * up into something that was never measured, and a usable one is scaled to unit length.
+         */
+        void adoptOrientationReference();
 
         // Cover ---------------------------------------------------------------------------------------
 
         IPState moveCap(CapTarget target);
+
+        /**
+         * @brief Stops the front flap where it is, abandoning whatever it was doing.
+         *
+         * INDI's dust cap interface opens and closes and has no stop, so this is a property of the driver's
+         * own. What the flap is afterwards is left to the next status sample to say.
+         */
+        bool abortCap();
+
         void adoptCapStateFromPosition(const scopelink::Status &status);
 
         // Motion ---------------------------------------------------------------------------------------
@@ -213,6 +261,9 @@ class ScopeLink : public INDI::DefaultDevice, public INDI::FocuserInterface, pub
 
         /** @brief What one flap state is called, for the property that shows it. */
         static const char *flapStateName(scopelink::FlapState state);
+
+        /** @brief What a motor is doing, for MOTOR_MOTION: Clockwise, Counterclockwise or Halted. */
+        static const char *motionName(scopelink::MotorDirection direction);
 
         // Rotator -------------------------------------------------------------------------------------
 
@@ -258,8 +309,8 @@ class ScopeLink : public INDI::DefaultDevice, public INDI::FocuserInterface, pub
          */
         struct ParameterSwitch
         {
-                uint32_t id{ 0 };
-                std::unique_ptr<INDI::PropertySwitch> property;
+            uint32_t id{ 0 };
+            std::unique_ptr<INDI::PropertySwitch> property;
         };
 
         /**
@@ -272,17 +323,17 @@ class ScopeLink : public INDI::DefaultDevice, public INDI::FocuserInterface, pub
          */
         struct ParameterGroup
         {
-                /** The group as the firmware describes it, which is what names and labels the property. */
-                const scopelink::DidGroupInfo *info{ nullptr };
+            /** The group as the firmware describes it, which is what names and labels the property. */
+            const scopelink::DidGroupInfo *info{ nullptr };
 
-                /** The group's numeric parameters, null when it has none of them. */
-                std::unique_ptr<INDI::PropertyNumber> property;
+            /** The group's numeric parameters, null when it has none of them. */
+            std::unique_ptr<INDI::PropertyNumber> property;
 
-                /** Identifier behind each element of that property, in element order. */
-                std::vector<uint32_t> identifiers;
+            /** Identifier behind each element of that property, in element order. */
+            std::vector<uint32_t> identifiers;
 
-                /** The group's enumerated parameters, one switch vector each. */
-                std::vector<ParameterSwitch> switches;
+            /** The group's enumerated parameters, one switch vector each. */
+            std::vector<ParameterSwitch> switches;
         };
 
         void buildParameterGroups();
@@ -365,6 +416,21 @@ class ScopeLink : public INDI::DefaultDevice, public INDI::FocuserInterface, pub
 
         void readFaults();
         void clearFaults();
+
+        /**
+         * @brief Clears one stored fault, named by the number this controller sends for it.
+         *
+         * Refused, with the reason, for a number the store does not hold. Reads the store back afterwards, as
+         * clearing the whole store does, because a fault whose cause is still present is raised again at once.
+         */
+        void clearFault(int wireCode);
+
+        /**
+         * @brief One fault as a line of JSON, for FAULT_DETAILS: what a program reading the store needs,
+         *        the whole freeze frame included, where FAULT_STORE has a sentence for a person.
+         */
+        static std::string faultDetails(const scopelink::Fault &fault);
+
         void readEepromStatistics();
         void publishLinkHealth();
 
@@ -437,10 +503,10 @@ class ScopeLink : public INDI::DefaultDevice, public INDI::FocuserInterface, pub
         /** @brief Everything that differs between the motors the calibration page can drive. */
         struct MotorChannel
         {
-                std::string name;
-                int motorId{ 0 };
-                uint32_t savedPositionDid{ 0 };
-                uint32_t maximumPositionDid{ 0 };
+            std::string name;
+            int motorId{ 0 };
+            uint32_t savedPositionDid{ 0 };
+            uint32_t maximumPositionDid{ 0 };
         };
 
         /**
@@ -482,7 +548,10 @@ class ScopeLink : public INDI::DefaultDevice, public INDI::FocuserInterface, pub
          * to, so the cover is neither published nor claimed as a dust cap. Every part has to have one - a
          * two part flap with one calibrated part cannot be opened any more than a flap with none can.
          */
-        bool hasUsableFlap() const { return m_flapTravel > 0; }
+        bool hasUsableFlap() const
+        {
+            return m_flapTravel > 0;
+        }
 
         /** @brief Reads the assignment again after something has written one of its identifiers. */
         void refreshMotorRoles();
@@ -585,15 +654,35 @@ class ScopeLink : public INDI::DefaultDevice, public INDI::FocuserInterface, pub
         /** Number of consecutive polls that have failed, which is what decides when to give up. */
         int m_failedPolls{ 0 };
 
+        /** Smooths the sensor module's readings. Started again on every connection. */
+        scopelink::ReadingFilter m_readingFilter;
+
+        /** The last smoothed acceleration, empty while the module is not reporting one. */
+        std::optional<scopelink::TubeOrientation::Vector> m_smoothedAcceleration;
+
+        /**
+         * What the accelerometer read with the tube level and not rolled, as a unit vector in the sensor's
+         * axes, or empty where nobody has set one.
+         *
+         * A fact about how the module is fitted to this telescope, so it is kept with the driver's
+         * configuration and not on the controller, the same as the Windows driver keeps it: the firmware
+         * has no use for it. Kept as what was measured rather than as the angles it was out by, so that the
+         * file can be checked against the accelerometer by anybody holding the tube level.
+         */
+        std::optional<scopelink::TubeOrientation::Vector> m_orientationReference;
+
         /**
          * A restart in progress: the port it is waiting on, when to give up, and when to look again.
          *
          * The port is remembered rather than asked for while the wait runs, because the connection plugin
          * has been disconnected and the wait is what decides whether it is ever reconnected. Nothing here
-         * outlives the wait; m_restarting is what says there is one.
+         * outlives the wait; m_restarting is what says there is one. An answer counts only once the port has
+         * been seen gone, or once the settling time is up for a port that never goes.
          */
         bool m_restarting{ false };
+        bool m_restartPortGone{ false };
         std::string m_restartPort;
+        std::chrono::steady_clock::time_point m_restartSettled;
         std::chrono::steady_clock::time_point m_restartDeadline;
         std::chrono::steady_clock::time_point m_restartNextProbe;
 
@@ -660,6 +749,10 @@ class ScopeLink : public INDI::DefaultDevice, public INDI::FocuserInterface, pub
         INDI::PropertyNumber FocusTemperatureNP{ 1 };
 
         INDI::PropertySwitch CapParkSP{ 2 };
+
+        /** Stops the flap; published with CAP_PARK. */
+        INDI::PropertySwitch CapAbortSP{ 1 };
+
         INDI::PropertyNumber CapPositionNP{ 2 };
 
         /**
@@ -678,8 +771,46 @@ class ScopeLink : public INDI::DefaultDevice, public INDI::FocuserInterface, pub
 
         INDI::PropertyNumber RailsNP{ 3 };
         INDI::PropertyNumber TemperatureNP{ 3 };
+
+        /**
+         * Humidity, dew point and how far the mirror is above it, published only where the sensor module
+         * has the humidity sensor.
+         */
+        INDI::PropertyNumber ClimateNP{ 3 };
+
+        /** The three axes of the sensor module's accelerometer, published only where it has one. */
+        INDI::PropertyNumber AccelerationNP{ 3 };
+
+        /** Altitude and roll of the tube, published with the accelerometer. */
+        INDI::PropertyNumber OrientationNP{ 2 };
+
+        /** Set and clear the orientation reference. */
+        INDI::PropertySwitch OrientationReferenceSP{ 2 };
+
+        /**
+         * The orientation reference itself, all zeros where there is none. Read only once published, and
+         * defined before the device connects - writable for that moment - so that it can be restored from
+         * the configuration file: a property that only appears later is one there is nothing to restore
+         * into, and libindi refuses to restore into a read only one.
+         */
+        INDI::PropertyNumber OrientationReferenceNP{ 3 };
         /** Sized at connect time from the motor count - two up to generation 3, three from generation 4. */
         INDI::PropertyNumber MotorLoadNP{ 2 };
+
+        /**
+         * Every motor's position in its own steps, and which way it is turning, sized as MotorLoadNP is.
+         * By motor rather than by job, as the status frame reports them: the focuser's position is also its
+         * property's, but the rotator's there is an angle and the flap's is its first part's alone, and a
+         * move made from the Calibration tab shows nowhere else at all.
+         */
+        INDI::PropertyNumber MotorPositionNP{ 2 };
+        INDI::PropertyText MotorMotionTP{ 2 };
+
+        /**
+         * The controller's own supplies, temperature, load and bus errors. Published whenever a controller
+         * is connected: it is read only and costs nothing, and a client that wants it should not have to
+         * change a setting the user sees to get it.
+         */
         INDI::PropertyNumber ControllerNP{ 7 };
 
         INDI::PropertySwitch FanOverrideSP{ 2 };
@@ -688,13 +819,39 @@ class ScopeLink : public INDI::DefaultDevice, public INDI::FocuserInterface, pub
 
         INDI::PropertySwitch AuxPowerSP{ 2 };
         /**
+         * What is plugged into each power output, which labels its controls. Kept in this driver's
+         * configuration: the controller holds no names.
+         */
+        INDI::PropertyText OutputNamesTP{ 2 };
+
+        /**
+         * The outputs, 0 or 1, that run as dew heaters, in output order. Read from the first status sample
+         * when the controller connects: the firmware reads an output's mode as it starts, so a change of
+         * mode takes a restart, and a restart reconnects.
+         */
+        std::vector<int> m_heaterOutputs;
+
+        /**
+         * One element per dew heater: the duty it is running at, in percent, which sets it by hand. Sized at
+         * connect time from m_heaterOutputs, and only defined on a controller that has a heater.
+         */
+        INDI::PropertyNumber DewHeaterNP{ 2 };
+
+        /** One element per dew heater: on while the controller sets its duty from the dew point. */
+        INDI::PropertySwitch DewHeaterAutoSP{ 2 };
+
+        /**
+         * One lamp per dew heater: green while automatic control is following the dew point, amber while it
+         * is on automatic with no dew point to follow and runs its power-up duty, and idle when set by hand.
+         */
+        INDI::PropertyLight DewHeaterLP{ 2 };
+        /**
          * Sized at connect time: two ports and two fault lamps on generation 3, six ports and no fault
          * lamps on generation 4.
          */
         INDI::PropertyLight UsbHubLP{ 4 };
 
         INDI::PropertyNumber StepMultiplierNP{ 1 };
-        INDI::PropertySwitch DeveloperSP{ 2 };
 
         /** Generation the simulated controller reports. Only consulted while simulation is on. */
         INDI::PropertySwitch SimulatedGenerationSP{ 4 };
@@ -709,6 +866,12 @@ class ScopeLink : public INDI::DefaultDevice, public INDI::FocuserInterface, pub
         INDI::PropertyNumber FaultCountNP{ 2 };
         INDI::PropertySwitch DiagnosticActionSP{ 3 };
         INDI::PropertyText FaultStoreTP{ MaxShownFaults };
+
+        /** The same faults as FAULT_STORE, one line of JSON each, with the whole freeze frame. */
+        INDI::PropertyText FaultDetailsTP{ MaxShownFaults };
+
+        /** Clears the one stored fault whose number is written to it. */
+        INDI::PropertyNumber FaultClearNP{ 1 };
         INDI::PropertyNumber EepromNP{ 7 };
         INDI::PropertyText LinkHealthTP{ 1 };
 

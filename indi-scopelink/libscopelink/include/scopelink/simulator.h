@@ -42,16 +42,19 @@ class SimulatedController
          * @param hardwareMajor Generation to imitate, 2 to 4. What it offers follows from that - how many
          *        motors it drives, how many downstream USB ports it reports, and which fault numbering it
          *        speaks.
-         * @param interfaceMinor Interface version to report, 0 or 1
+         * @param interfaceMinor Interface version to report, 0 to 3
          *
          * The two are separate for the same reason the capability set keeps them apart: the same
          * generation 3 board runs both interface versions, and 1.1 changes the frames it sends without
          * changing anything about the board. Simulating only 1.0 is what let a driver that could not
          * connect to a 1.1 controller at all pass its whole test suite.
          *
-         * Generation 4 exists only on interface 1.1 - it is the board the assignment was built for - so a
+         * Generation 4 exists only from interface 1.1 - it is the board the assignment was built for - so a
          * caller that asks for generation 4 on 1.0 gets a controller nobody makes. The tool that serves
-         * this refuses that pair rather than serving it.
+         * this refuses that pair rather than serving it. On 1.3 power output 1 is a dew heater under
+         * automatic control and output 2 a switch, so that both kinds of output are there to be driven.
+         * From 1.2 the controller reports module B, the one
+         * with every sensor, so that each reading the status frame can carry has a value to carry.
          */
         explicit SimulatedController(int hardwareMajor, int interfaceMinor = 0);
 
@@ -62,22 +65,22 @@ class SimulatedController
         /** @brief One simulated motor, moving towards its target at a fixed rate. */
         struct Motor
         {
-                int position{ 0 };
-                int target{ 0 };
-                unsigned load{ 0 };
+            int position{ 0 };
+            int target{ 0 };
+            unsigned load{ 0 };
 
-                /** @brief Advances towards the target and reports the status byte the wire format uses. */
-                uint8_t advance(long elapsedMs);
+            /** @brief Advances towards the target and reports the status byte the wire format uses. */
+            uint8_t advance(long elapsedMs);
         };
 
         /** @brief One entry of the fault store, as both the status frame and the fault read report it. */
         struct StoredFault
         {
-                uint16_t code{ 0 };
-                uint8_t occurrences{ 1 };
+            uint16_t code{ 0 };
+            uint8_t occurrences{ 1 };
 
-                /** Still present now, as opposed to recorded and since cleared up. */
-                bool active{ false };
+            /** Still present now, as opposed to recorded and since cleared up. */
+            bool active{ false };
         };
 
         static long now();
@@ -91,10 +94,33 @@ class SimulatedController
         Frame statusPayload() const;
         uint8_t flapState() const;
         Frame faultPayload() const;
+        Frame clearFaults(const Frame &payload);
         Frame dataIdentifier(const Frame &payload);
         Frame motorCommand(const Frame &payload);
         Frame functionCommand(const Frame &payload);
         Frame fanCommand(const Frame &payload);
+        Frame powerOutputCommand(const Frame &payload);
+
+        /**
+         * @brief Reads how each power output is to run, as a controller does at startup and on a reset:
+         *        whether it is a dew heater, and the control and duty a heater starts with.
+         */
+        void startPowerOutputs();
+
+        /** @brief Switches a power output on or off, which a dew heater takes as the firmware does. */
+        void switchPowerOutput(int output, bool on);
+
+        /** @brief What an output is running at, in percent: the duty a heater is under, 0 or 100 for a switch. */
+        int powerOutputDuty(int output) const;
+
+        /** @brief The duty automatic dew control gives a heater, from the margin the status frame reports. */
+        int automaticDuty(int output) const;
+
+        /** @brief True while a heater under automatic control has no dew point: the module has no humidity sensor. */
+        bool powerOutputInFallback(int output) const;
+
+        /** @brief The byte of power output modes an interface 1.3 status frame ends with. */
+        uint8_t powerOutputModes() const;
 
         /**
          * @brief The assignment this controller holds in its configuration, worked out from its own
@@ -149,9 +175,25 @@ class SimulatedController
          */
         MotorRoles m_running;
 
-        bool m_fanOverride[2]{ false, false };
-        bool m_fanOn[2]{ false, false };
-        bool m_power[2]{ false, false };
+        bool m_fanOverride[2] { false, false };
+        bool m_fanOn[2] { false, false };
+        bool m_power[2] { false, false };
+
+        /**
+         * Which outputs run as dew heaters. Read from 0x0900 and 0x0902 at startup and on a reset and not
+         * otherwise, as the firmware does: a mode written while it runs takes effect at the next restart.
+         */
+        bool m_heater[2] { false, false };
+
+        /** True while a heater is under automatic dew control. */
+        bool m_heaterAutomatic[2] { false, false };
+
+        /** The duty a heater runs at when set by hand. */
+        int m_heaterDuty[2] { 0, 0 };
+
+        /** What switching a heater on goes back to: its last control, and its last duty that was not zero. */
+        bool m_heaterResumeAutomatic[2] { false, false };
+        int m_heaterResumeDuty[2] { 100, 100 };
         int m_flatboxDuty{ 0 };
 
         std::map<uint32_t, int> m_dids;
@@ -160,16 +202,17 @@ class SimulatedController
         std::map<uint32_t, size_t> m_didLength;
 
         /**
-         * One stored fault: the infrared sensor communication timeout, still active. It is the fault a
-         * developer is most likely to meet on a unit whose sensor has failed, and it gives the fault store
-         * and its freeze frame something to show.
+         * Two stored faults: the infrared sensor communication timeout, still active, which is the fault a
+         * developer is most likely to meet on a unit whose sensor has failed; and an over temperature
+         * warning seen once and gone since, which is the commonest thing a real store holds besides. Two,
+         * so that clearing one of them can be told apart from clearing the store.
          *
-         * Written here as the FaultCode identity, which the constructor turns into the number this
-         * generation sends for it. The two agree on every controller before generation 4 and part company
-         * on that one, so a literal here would have been the wrong fault on exactly the controller this
-         * translation exists for.
+         * Written here as FaultCode identities (4 and 25), which the constructor turns into the numbers
+         * this generation sends for them. The two agree on every controller before generation 4 and part
+         * company on that one, so a literal wire number here would have been the wrong fault on exactly the
+         * controller this translation exists for.
          */
-        std::vector<StoredFault> m_faults{ StoredFault{ 4, 3, true } };
+        std::vector<StoredFault> m_faults{ StoredFault{ 4, 3, true }, StoredFault{ 25, 1, false } };
 };
 
 /**
@@ -185,7 +228,7 @@ class SimulatedTransport : public ISerialTransport
     public:
         /**
          * @param hardwareMajor Generation the simulated controller reports, 2 or 3
-         * @param interfaceMinor Interface version it reports, 0 or 1
+         * @param interfaceMinor Interface version it reports, 0 to 3
          */
         explicit SimulatedTransport(int hardwareMajor, int interfaceMinor = 0);
 

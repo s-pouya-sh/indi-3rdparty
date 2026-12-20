@@ -22,6 +22,23 @@ if(APPLE)
   ## This one is needed for Craft
   include_directories("${CMAKE_INSTALL_PREFIX}/include")
 
+  ## INDI and most vendor SDKs use @rpath install names (e.g. @rpath/libindidriver.2.dylib).
+  ## CMake strips the build RPATH on install, leaving installed drivers with no LC_RPATH, so
+  ## keep the directories of linked libraries outside the build tree in the install RPATH.
+  ## Respect any value passed on the command line (e.g. by Craft).
+  if(NOT DEFINED CMAKE_INSTALL_RPATH_USE_LINK_PATH)
+    set(CMAKE_INSTALL_RPATH_USE_LINK_PATH ON)
+  endif()
+  ## Vendor SDKs (ASI, QHY, Atik, ...) load @rpath/libusb-1.0.0.dylib, which CMake cannot see
+  ## since drivers link libusb by its absolute install name, so add the libusb directory too.
+  if(NOT DEFINED CMAKE_INSTALL_RPATH)
+    find_package(USB1 QUIET)
+    if(USB1_FOUND)
+      get_filename_component(_usb1_lib_dir "${USB1_LIBRARY}" DIRECTORY)
+      set(CMAKE_INSTALL_RPATH "${_usb1_lib_dir}")
+    endif()
+  endif()
+
   # FIX_LIBRARY_LINK Macro
   # This macro will check MacOS Binary Libraries provided by third parties for external links that could cause linking and packaging problems
   # If the FIX_MACOS_LIBS option is enabled when building, it will also attempt to fix the problems, which should then allow the build to continue.
@@ -307,6 +324,18 @@ else(NUTCLIENT_FOUND)
   )
   option(WITH_NUT "Install INDI NUT Driver" Off)
 endif(NUTCLIENT_FOUND)
+
+find_package(Mosquitto)
+if(MOSQUITTO_FOUND)
+  message(STATUS "Since libmosquitto was found, INDI Weather MQTT Driver can be built")
+  option(WITH_WEATHER_MQTT "Install INDI Weather MQTT Driver" On)
+else(MOSQUITTO_FOUND)
+  message(
+    STATUS
+    "Since libmosquitto was not found, INDI Weather MQTT Driver will not be built"
+  )
+  option(WITH_WEATHER_MQTT "Install INDI Weather MQTT Driver" Off)
+endif(MOSQUITTO_FOUND)
 
 # Add/remove cases for OSX
 if(${CMAKE_SYSTEM_NAME} MATCHES "Darwin")
@@ -757,6 +786,11 @@ else(BUILD_LIBS)
 
   if(WITH_WEEWX_JSON)
     add_subdirectory(indi-weewx-json)
+  endif()
+
+  # Weather MQTT
+  if(WITH_WEATHER_MQTT)
+    add_subdirectory(indi-weather-mqtt)
   endif()
 
   if(WITH_NIGHTSCAPE)
